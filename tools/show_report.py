@@ -27,6 +27,7 @@ AMOUNT_COLUMNS = ["gross sales", "gross", "total collected", "amount", "total", 
 def load_counter(paths, mode):
     near_col = "phones_near" if mode == "phones" else "devices_near"
     stop_col = "stops_phones" if mode == "phones" else "stops_all"
+    new_col = "new_phones" if mode == "phones" else "new_near"
     rows = []
     for p in paths:
         with open(p, newline="", encoding="utf-8-sig") as f:
@@ -39,6 +40,7 @@ def load_counter(paths, mode):
                         "show": (r.get("show") or "").strip(),
                         "near": int(r.get(near_col) or 0),
                         "stops": int(r.get(stop_col) or 0),
+                        "new": int(r[new_col]) if r.get(new_col) else None,  # None: older firmware
                     })
                 except (KeyError, ValueError):
                     continue
@@ -173,6 +175,9 @@ def build_report(groups, sales, ratio, mode):
             out.append(f"{minutes / 60:.1f} hours logged (no clock time: open the phone page during the show to set it)\n")
         out.append("| Metric | Value |\n|---|---|")
         out.append(f"| Est. visitors (stopped at booth) | {visitors:.0f} |")
+        new = [r["new"] for r in rows if r["new"] is not None]
+        if new:
+            out.append(f"| Unique {'phones & watches' if mode == 'phones' else 'devices'} nearby | {sum(new)} |")
         out.append(f"| Avg nearby per minute | {avg_near:.1f} |")
         out.append(f"| Background (lowest minute) | {background} |")
         if sales:
