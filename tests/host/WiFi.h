@@ -4,7 +4,9 @@
 struct IPAddress { String toString() { return "192.168.4.1"; } };
 struct FakeWiFi {
   void mode(int) {}
-  void softAP(const char *, const char *) {}
+  std::string pass;
+  bool softAP(const char *, const char *p) { pass = p; return true; }
+  bool softAPdisconnect(bool) { return true; }
   IPAddress softAPIP() { return {}; }
 };
 extern FakeWiFi WiFi;

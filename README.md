@@ -84,7 +84,11 @@ This needs the page to have been opened at least once before the power cut, beca
 
 To avoid counting a device twice, the counter stores a scrambled ID for each one, never the Bluetooth address itself.
 
-**Change the Wi-Fi password** in `src/main.cpp` (`AP_PASS`, 8+ characters) before using it at a real show — otherwise anyone nearby who reads this README could join and erase your data.
+### Wi-Fi password
+
+**Change it before a real show**: anyone nearby who reads this README could otherwise join and erase your data. Type a new one (8 to 63 characters) under **Wi-Fi password** on the page and tap **Change**. Every phone then has to join again with the new password; yours may need to forget the BoothCounter network first. The new password stays after a power cut, a firmware update or **Erase all data**.
+
+**Forgot it?** Connect the board to a computer by USB, open the serial monitor and type a capital `P`. The password goes back to `craftshow` and your counts are kept.
 
 ## Show report
 
@@ -130,6 +134,7 @@ Storage: about 40 bytes per minute; the ~900 KB data area holds months of shows.
 | `d` | dump the raw log |
 | `a` | dump time anchors, show names and which power-ups belong to the same show |
 | `n` | list devices heard so far this minute: signal, near, phone/watch, stationary |
+| `P` | put the Wi-Fi password back to the starting one (keeps all data) |
 | `X` | erase all data |
 
 ## Settings
@@ -139,7 +144,7 @@ At the top of `src/main.cpp`:
 | Setting | Default | Meaning |
 |---|---|---|
 | `AP_SSID` | `BoothCounter` | Wi-Fi network name |
-| `AP_PASS` | `craftshow` | Wi-Fi password (8+ chars) |
+| `AP_PASS` | `craftshow` | starting Wi-Fi password, used until you change it on the page |
 | `DEFAULT_NEAR_RSSI` | `-70` | "near" threshold in dBm (also settable from the page) |
 | `DEFAULT_STOP_SEC` | `30` | seconds near that count as a stop (also settable from the page) |
 | `STOP_GAP_SEC` | `20` | a stay carries on if the device goes unheard for up to this long |

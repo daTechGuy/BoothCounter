@@ -68,8 +68,9 @@ inline String operator+(const String &a, const String &b) { return a.s + b.s; }
 
 struct FakeSerial {
   void begin(int) {}
-  int available() { return 0; }
-  int read() { return -1; }
+  std::string input;
+  int available() { return (int)input.size(); }
+  int read() { int c = input[0]; input.erase(0, 1); return c; }
   void write(int) {}
   void println(const char *) {}
   void printf(const char *, ...) {}

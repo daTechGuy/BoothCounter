@@ -113,6 +113,37 @@ int main() {
     powerUp([] { stay(0, 15); minute(); CHECK_EQ(sessStopsAll, 1); });
   });
 
+  test("the Wi-Fi password can be changed, is kept, and can be reset over USB", [] {
+    powerUp([] {
+      CHECK_EQ(WiFi.pass == "craftshow", true);
+      firstHalf();
+      for (const char *bad : {"short", " startspace", "endspace ", "caf\xC3\xA9 latte", ""}) {
+        server.request("/api/password", {{"p", bad}});
+        CHECK_EQ(apPass == "craftshow", true);
+      }
+      CHECK_EQ(has(server.request("/api/password", {{"p", "my new & pass"}}), "ok"), true);
+      loop();
+      CHECK_EQ(WiFi.pass == "craftshow", true); // the page gets its answer first
+      fakeMillis += 2000;
+      loop();
+      CHECK_EQ(WiFi.pass == "my new & pass", true);
+    });
+    powerUp([] {
+      CHECK_EQ(WiFi.pass == "my new & pass", true);
+      server.request("/api/clear");
+      CHECK_EQ(apPass == "my new & pass", true);
+      hear(1);
+      minute();
+      Serial.input = "P";
+      loop();
+      fakeMillis += 2000;
+      loop();
+      CHECK_EQ(WiFi.pass == "craftshow", true);
+      CHECK_EQ(sessNewNear, 1);
+    });
+    powerUp([] { CHECK_EQ(WiFi.pass == "craftshow", true); });
+  });
+
   test("a power cut keeps the total and doesn't recount devices", [] {
     powerUp(firstHalf);
     powerUp([] {

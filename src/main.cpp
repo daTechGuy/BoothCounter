@@ -18,6 +18,7 @@
 //
 // USB serial commands (115200): s=status  d=dump log  a=time anchors
 //                               n=devices this minute  X=erase all data
+//                               P=back to the starting Wi-Fi password
 //
 // NOTE: this counts devices, not people. Treat the numbers as a traffic index
 // and calibrate them against a few hand counts.
@@ -37,7 +38,7 @@
 
 // ---------------- settings ----------------
 static const char *AP_SSID = "BoothCounter";
-static const char *AP_PASS = "craftshow"; // 8+ characters. Change before a show.
+static const char *AP_PASS = "craftshow"; // starting password; change it on the page
 static const int DEFAULT_NEAR_RSSI = -70; // dBm. Higher (e.g. -60) = closer only.
 static const uint32_t SCAN_SECONDS = 5; // each device is reported once per scan
 static const int MAX_PER_MIN = 400;       // unique devices tracked per minute
@@ -78,6 +79,8 @@ int stopSec = DEFAULT_STOP_SEC;
 bool phonesMode = true; // headline numbers count phones/watches only
 bool fsOk = false;
 String showName;
+String apPass;
+uint32_t apRestartAt = 0; // when to restart the Wi-Fi with a new password (0 = not needed)
 
 // devices heard in the current minute (filled from the BLE task)
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -695,10 +698,13 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:right;
 <div class="mut" style="margin-top:6px">-60 ≈ right at the table · -70 ≈ booth + aisle in front · -80 ≈ much of the room</div>
 <div class="mut" style="margin:12px 0 6px">"Stopped" means staying nearby for at least</div>
 <input id="stop" type="number" min="10" max="600" step="5" style="width:90px"> seconds <button onclick="saveStop()">Save</button></div>
+<div class="card"><div class="mut">Wi-Fi password</div><div class="flex" style="margin-top:6px">
+<input id="pass" maxlength="63" placeholder="New password" autocomplete="off" autocapitalize="none" spellcheck="false"><button onclick="savePass()">Change</button></div>
+<div class="mut" id="passMsg" style="margin-top:6px">8 to 63 characters. Every phone has to join again with the new one.</div></div>
 <div class="card"><a class="btn" href="/log.csv">Download CSV</a> <button onclick="wipe()" class="warn">Erase all data</button>
 <div class="mut" id="fs" style="margin-top:8px"></div></div>
 </main><script>
-const $=id=>document.getElementById(id);let mode=1;
+const $=id=>document.getElementById(id);let mode=1,passOk='';
 fetch('/api/time?e='+Math.floor(Date.now()/1000)+'&tz='+new Date().getTimezoneOffset());
 async function tick(){try{const s=await (await fetch('/api/status')).json();mode=s.mode;const p=mode==1;
 $('headLbl').textContent=(p?'Phones & watches':'Devices')+' nearby, last minute';
@@ -719,6 +725,11 @@ async function saveThr(){await fetch('/api/threshold?v='+$('thr').value);tick()}
 async function saveStop(){await fetch('/api/stop?v='+$('stop').value);$('stop').blur();tick()}
 async function saveMode(){await fetch('/api/mode?v='+$('mode').value);await tick();sess()}
 async function saveName(){await fetch('/api/name?n='+encodeURIComponent($('name').value));$('name').blur();await tick();sess()}
+async function savePass(){const p=$('pass').value;if(!/^[!-~]([ -~]{6,61}[!-~])$/.test(p)){$('passMsg').textContent='Use 8 to 63 plain letters, numbers or symbols, with no space at the start or end.';return}
+if(p!==passOk){passOk=p;$('passMsg').textContent='New password: '+p+' - write it down, then tap Change again.';return} // no pop-up: join-Wi-Fi windows may block them
+passOk='';
+try{const r=await fetch('/api/password',{method:'POST',body:new URLSearchParams({p})});if(!r.ok)throw 0;$('pass').value='';
+$('passMsg').textContent='Changed. Now join the BoothCounter Wi-Fi again with the new password. Your phone may need to forget the network first.'}catch(e){$('passMsg').textContent='Could not confirm the change. Join the Wi-Fi again and try both passwords.'}}
 async function newShow(){if(confirm('Start a new show? The earlier data is kept as its own show.')){await fetch('/api/newshow',{method:'POST'});await tick();sess()}}
 async function wipe(){if(confirm('Erase ALL logged data? This cannot be undone.')){await fetch('/api/clear',{method:'POST'});tick();sess()}}
 tick().then(sess);setInterval(tick,5000);setInterval(sess,60000);
@@ -816,6 +827,33 @@ void handleStop() {
     }
   }
   server.send(200, "text/plain", String(stopSec));
+}
+
+bool validPass(const String &p) { // what WPA2 accepts, minus spaces at the ends
+  if (p.length() < 8 || p.length() > 63) return false;
+  for (size_t i = 0; i < p.length(); i++)
+    if (p[i] < ' ' || p[i] > '~') return false;
+  return p[0] != ' ' && p[p.length() - 1] != ' ';
+}
+
+void startWifi() {
+  if (!WiFi.softAP(AP_SSID, apPass.c_str())) Serial.println("! Wi-Fi did not start");
+}
+
+void setPassword(const String &p) {
+  if (prefs.putString("pass", p) != p.length()) { // not saved: keep the old one
+    Serial.println("! could not save the Wi-Fi password");
+    return;
+  }
+  apPass = p;
+  apRestartAt = (millis() + 1500) | 1; // leave time for the page to get its answer
+}
+
+void handlePassword() {
+  String p = server.arg("p");
+  if (validPass(p)) setPassword(p);
+  bool ok = apPass == p;
+  server.send(ok ? 200 : 400, "text/plain", ok ? "ok" : "not changed");
 }
 
 void handleMode() {
@@ -973,6 +1011,9 @@ void handleSerial() {
         Serial.printf("  %012llx  %4d dBm%s%s%s\n", (unsigned long long)a[i], r[i], r[i] >= nearRssi ? "  near" : "",
                       p[i] ? "  phone/watch" : "", st);
       }
+    } else if (c == 'P') {
+      setPassword(AP_PASS);
+      Serial.printf("Wi-Fi password is back to: %s\n", AP_PASS);
     } else if (c == 'X') {
       eraseAll();
     }
@@ -999,7 +1040,9 @@ void setup() {
   findPreviousShow();
 
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  apPass = prefs.getString("pass", AP_PASS);
+  if (!validPass(apPass)) apPass = AP_PASS;
+  startWifi();
   dns.start(53, "*", WiFi.softAPIP());
 
   server.on("/", [] { server.send_P(200, "text/html", PAGE); });
@@ -1012,6 +1055,7 @@ void setup() {
   server.on("/api/sessions", handleSessions);
   server.on("/log.csv", handleCsv);
   server.on("/api/clear", HTTP_POST, [] { eraseAll(); server.send(200, "text/plain", "ok"); });
+  server.on("/api/password", HTTP_POST, handlePassword);
   server.on("/api/newshow", HTTP_POST, [] { splitShow(); server.send(200, "text/plain", "ok"); });
   server.onNotFound(handleRedirect);
   server.begin();
@@ -1036,6 +1080,11 @@ void loop() {
   server.handleClient();
   handleSerial();
   ledTick();
+  if (apRestartAt && (int32_t)(millis() - apRestartAt) >= 0) {
+    apRestartAt = 0;
+    WiFi.softAPdisconnect(false); // drop phones that joined with the old password
+    startWifi();
+  }
   if (!scanning && (int32_t)(millis() - scanRetryAt) >= 0) startScan();
   if ((int32_t)(millis() - nextMinuteMs) >= 0) {
     nextMinuteMs += 60000;
