@@ -35,6 +35,7 @@
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <map>
+#include <vector>
 
 // ---------------- settings ----------------
 static const char *AP_SSID = "BoothCounter";
@@ -65,6 +66,7 @@ static const char *LOG_FILE = "/log.csv";
 static const char *ANCHOR_FILE = "/anchors.csv";
 static const char *NAMES_FILE = "/names.csv";
 static const char *LINKS_FILE = "/links.csv"; // power-up, first power-up of the same show
+static const char *INFO_FILE = "/info.csv";   // sales, booth fee and note per show
 static const char *SEEN_FILE = "/seen.bin";   // scrambled IDs of devices already counted this show
 
 // ---------------- state ----------------
@@ -298,15 +300,42 @@ std::map<uint32_t, String> loadNames() {
   return m;
 }
 
-// keep names safe for CSV, JSON and HTML
-String cleanName(const String &in) {
+// keep names and notes safe for CSV, JSON and HTML
+String cleanText(const String &in, size_t maxLen, const char *symbols) {
   String out;
-  for (size_t i = 0; i < in.length() && out.length() < 40; i++) {
+  for (size_t i = 0; i < in.length() && out.length() < maxLen; i++) {
     char c = in[i];
-    if (isalnum((unsigned char)c) || strchr(" -_.'&#/()!", c)) out += c;
+    if (c == '\n') c = ' ';
+    if (isalnum((unsigned char)c) || strchr(symbols, c)) out += c;
   }
   out.trim();
   return out;
+}
+
+String cleanName(const String &in) { return cleanText(in, 40, " -_.'&#/()!"); }
+String cleanNote(const String &in) { return cleanText(in, 160, " -_.'&#/()!,:;?%+$"); }
+
+// what you typed in about a show. Money is in cents, -1 = not entered.
+struct Info {
+  long sales = -1, fee = -1;
+  String note;
+};
+
+std::map<uint32_t, Info> loadInfo() { // by the show's first power-up
+  std::map<uint32_t, Info> m;
+  if (!fileExists(INFO_FILE)) return m;
+  File f = LittleFS.open(INFO_FILE, FILE_READ);
+  while (f && f.available()) {
+    String l = f.readStringUntil('\n');
+    unsigned long b;
+    Info in;
+    int at = 0;
+    if (sscanf(l.c_str(), "%lu,%ld,%ld,%n", &b, &in.sales, &in.fee, &at) != 3 || !at) continue;
+    in.note = l.substring(at);
+    m[b] = in; // last one wins
+  }
+  if (f) f.close();
+  return m;
 }
 
 String localTime(const Anchor &a, uint32_t minute) {
@@ -526,6 +555,7 @@ void eraseAll() {
   LittleFS.remove(ANCHOR_FILE);
   LittleFS.remove(NAMES_FILE);
   LittleFS.remove(LINKS_FILE);
+  LittleFS.remove(INFO_FILE);
   LittleFS.remove(SEEN_FILE);
   uniqClear();
   havePrev = resumed = false;
@@ -675,7 +705,8 @@ h1{font-size:20px;margin:4px 0 12px}.card{background:var(--card);border:1px soli
 #bars{display:flex;align-items:flex-end;gap:2px;height:80px;margin-top:8px}#bars div{flex:1;background:var(--bar);border-radius:2px 2px 0 0;min-height:1px}
 button,input,select{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg)}
 a.btn{display:inline-block;padding:8px 12px;border-radius:8px;background:var(--bar);color:#fff;text-decoration:none}
-table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:right;padding:4px;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left}
+.show{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}.show .row{margin:6px 0}.show .num{font-size:20px}
+summary{cursor:pointer;color:var(--bar);padding:6px 0}label{display:block;margin:6px 0}label input{display:block;width:100%;box-sizing:border-box;margin-top:2px}
 .warn{color:var(--warn)}.flex{display:flex;gap:8px}.flex input{flex:1;min-width:0}
 </style></head><body><main>
 <h1 id="title">Booth Counter</h1>
@@ -690,7 +721,10 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:right;
 <div><div class="mut">Avg nearby / min</div><div class="num" id="avg">–</div></div>
 <div><div class="mut">Peak</div><div class="num" id="peak">–</div></div></div>
 <div class="card"><div class="mut">Nearby, last 60 minutes</div><div id="bars"></div><div class="mut" id="mins" style="margin-top:4px"></div></div>
-<div class="card"><div class="mut">Shows on file</div><div id="sess" class="mut">Loading…</div></div>
+<div class="card"><div class="mut">Compare your shows, best first by</div>
+<select id="sort" style="margin-top:6px" onchange="draw()"><option value="stops">Stops per hour</option><option value="dev">Devices per hour</option><option value="net">Left after booth fee</option><option value="sps">Sales per stop</option><option value="new">Newest first</option></select>
+<div id="sess" class="mut">Loading…</div>
+<div style="margin-top:12px"><a class="btn" href="/shows.csv">Download show table</a></div></div>
 <div class="card"><div class="mut" style="margin-bottom:6px">Count</div>
 <select id="mode" onchange="saveMode()"><option value="1">Phones &amp; watches only</option><option value="0">All Bluetooth devices</option></select>
 <div class="mut" style="margin:12px 0 6px">"Nearby" means signal stronger than</div>
@@ -717,10 +751,30 @@ if(document.activeElement!==$('thr'))$('thr').value=s.thr;if(document.activeElem
 if(document.activeElement!==$('name'))$('name').value=s.name;$('title').textContent=s.name||'Booth Counter';
 const r=p?s.ringPhones:s.ringNear;const mx=Math.max(1,...r);$('bars').innerHTML=r.map(v=>'<div style="height:'+(v/mx*100)+'%" title="'+v+'"></div>').join('');
 $('fs').textContent='Storage used: '+Math.round(s.fsUsed/1024)+' KB of '+Math.round(s.fsTotal/1024)+' KB'+(s.overflow?' · overflow '+s.overflow:'');}catch(e){}}
-async function sess(){try{const a=await (await fetch('/api/sessions')).json();const p=mode==1;
-if(!a.length){$('sess').textContent='No data yet.';return}
-$('sess').innerHTML='<table><tr><th>Show</th><th>Hours</th><th>Unique</th><th>Stops</th><th>Avg</th><th>Peak</th></tr>'+
-a.map(x=>'<tr><td>'+(x.name||'#'+x.boot)+'<br><span class="mut">'+(x.start||'time not set')+'</span></td><td>'+(x.minutes/60).toFixed(1)+'</td><td>'+(x.uniqueNear<0?'–':p?x.uniquePhones:x.uniqueNear)+'</td><td>'+(p?x.stopsPhones:x.stopsAll)+'</td><td>'+(p?x.avgPhones:x.avgNear)+'</td><td>'+(p?x.peakPhones:x.peakNear)+'</td></tr>').join('')+'</table>';}catch(e){}}
+let shows=[];
+async function sess(){if(document.querySelector('#sess details[open]'))return; // don't wipe what is being typed
+try{shows=await (await fetch('/api/sessions')).json();draw()}catch(e){}}
+const usd=c=>(c<0?'-':'')+'$'+(Math.abs(c)/100).toLocaleString('en-US',{minimumFractionDigits:c%100?2:0,maximumFractionDigits:2});
+const hr=h=>h<0?'–':(h%12||12)+(h<12?' AM':' PM');
+const txt=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+const cell=(l,v)=>'<div><div class="mut">'+l+'</div><div class="num">'+v+'</div></div>';
+const amt=c=>c<0?'':(c/100).toFixed(c%100?2:0);
+function draw(){if(!shows.length){$('sess').textContent='No data yet.';return}
+const p=mode==1,by=$('sort').value;
+const a=shows.map(x=>{const h=x.minutes/60,u=p?x.uniquePhones:x.uniqueNear,st=p?x.stopsPhones:x.stopsAll;
+const o={x,h,u,st,stops:st/h,dev:u<0?null:u/h,net:x.sales<0?null:x.sales-Math.max(x.fee,0),sps:x.sales<0||!st?null:x.sales/st,new:x.boot};
+o.ranked=by!='new'&&x.minutes>=30&&o[by]!==null;return o});
+a.sort((m,n)=>by=='new'?n.new-m.new:(n.ranked-m.ranked)||(m.ranked?n[by]-m[by]:n.new-m.new));
+$('sess').innerHTML=a.map((o,i)=>{const x=o.x;return '<div class="show"><b style="color:var(--fg)">'+(o.ranked?(i+1)+'. ':'')+(txt(x.name)||'Unnamed show')+'</b><div>'+(x.start||'time not set')+' · '+(x.minutes<60?x.minutes+' min':o.h.toFixed(1)+' hours')+(x.minutes<30&&by!='new'?' · too short to rank':'')+'</div>'+
+'<div class="row">'+cell('Stops / hour',o.stops.toFixed(1))+cell('Devices / hour',o.dev===null?'–':o.dev.toFixed(0))+cell('Busiest hour',hr(p?x.busyPhones:x.busyAll))+'</div>'+
+(o.net===null?'':'<div class="row">'+cell('Sales',usd(x.sales))+cell('After fee',x.fee<0?'–':usd(o.net))+cell('Sales / stop',o.sps===null?'–':usd(Math.round(o.sps)))+'</div>')+
+'<div>'+o.st+' stops'+(o.u<0?'':' · '+o.u+' devices')+' · average '+(p?x.avgPhones:x.avgNear)+' nearby, peak '+(p?x.peakPhones:x.peakNear)+'</div>'+
+(x.note?'<div style="color:var(--fg);margin-top:4px">'+txt(x.note)+'</div>':'')+
+'<details id="d'+x.boot+'"><summary>Sales, fee and note</summary><label>Total sales ($)<input inputmode="decimal" value="'+amt(x.sales)+'"></label><label>Booth fee ($)<input inputmode="decimal" value="'+amt(x.fee)+'"></label><label>Note<input maxlength="160" placeholder="Weather, booth spot, nearby event" value="'+txt(x.note)+'"></label><button onclick="saveInfo('+x.boot+')">Save</button> <span class="warn"></span></details></div>'}).join('')}
+async function saveInfo(b){const d=$('d'+b),[s,f,n]=[...d.querySelectorAll('input')].map(i=>i.value);
+const c=v=>{v=v.replace(/[$,\s]/g,'');if(!v)return '';return /^\d{1,6}(\.\d{0,2})?$/.test(v)?String(Math.round(v*100)):null};
+const m=d.querySelector('.warn');if(c(s)===null||c(f)===null){m.textContent='Enter amounts like 425 or 425.50';return}
+try{const r=await fetch('/api/info',{method:'POST',body:new URLSearchParams({b,s:c(s),f:c(f),n})});if(!r.ok)throw 0;d.open=false;await sess()}catch(e){m.textContent='Not saved. Check the Wi-Fi and try again.'}}
 async function saveThr(){await fetch('/api/threshold?v='+$('thr').value);tick()}
 async function saveStop(){await fetch('/api/stop?v='+$('stop').value);$('stop').blur();tick()}
 async function saveMode(){await fetch('/api/mode?v='+$('mode').value);await tick();sess()}
@@ -894,20 +948,37 @@ void handleCsv() {
   server.sendContent("");
 }
 
-void handleSessions() {
-  struct Agg {
-    uint32_t minutes = 0, sumNear = 0, sumPhones = 0, stopsAll = 0, stopsPhones = 0;
-    int peakNear = 0, peakPhones = 0, minNear = 99999, minPhones = 99999;
-    int newNear = -1, newPhones = -1;
-  };
+// one row per show, totals over all its power-ups
+struct Show {
+  uint32_t boot = 0, minutes = 0, sumNear = 0, sumPhones = 0, stopsAll = 0, stopsPhones = 0;
+  int peakNear = 0, peakPhones = 0;
+  int newNear = -1, newPhones = -1;                    // -1 = logged before the unique count existed
+  uint16_t hourAll[24] = {}, hourPhones[24] = {};      // stops by hour of the day
+  String name, start;
+  Info info;
+
+  // hour of the day with the most stops, -1 if there were none or the time isn't known
+  int busiestHour(bool phones) const {
+    const uint16_t *h = phones ? hourPhones : hourAll;
+    int best = -1;
+    for (int i = 0; i < 24; i++)
+      if (h[i] && (best < 0 || h[i] > h[best])) best = i;
+    return best;
+  }
+};
+
+std::map<uint32_t, Show> loadShows() { // by the show's first power-up
+  std::map<uint32_t, Show> shows;
   auto links = loadLinks();
-  std::map<uint32_t, Agg> agg; // by the show's first power-up
+  auto anchors = loadAnchors();
   File f = fileExists(LOG_FILE) ? LittleFS.open(LOG_FILE, FILE_READ) : File();
   if (f) {
     while (f.available()) {
       Row r;
       if (!parseRow(f.readStringUntil('\n'), r)) continue;
-      Agg &g = agg[rootOf(links, r.boot)];
+      uint32_t root = rootOf(links, r.boot);
+      Show &g = shows[root];
+      g.boot = root;
       g.minutes++;
       g.sumNear += r.near;
       g.sumPhones += r.phones;
@@ -919,36 +990,105 @@ void handleSessions() {
       }
       g.peakNear = max(g.peakNear, r.near);
       g.peakPhones = max(g.peakPhones, r.phones);
-      g.minNear = min(g.minNear, r.near);
-      g.minPhones = min(g.minPhones, r.phones);
+      auto an = anchors.find(r.boot);
+      if (r.stopsAll && an != anchors.end()) {
+        const Anchor &a = an->second;
+        int64_t local = a.epoch - (int64_t)a.upSec + (int64_t)r.minute * 60 - (int64_t)a.tzMin * 60;
+        int hour = (local / 3600) % 24;
+        g.hourAll[hour] += r.stopsAll;
+        g.hourPhones[hour] += r.stopsPhones;
+      }
     }
     f.close();
   }
-  auto anchors = loadAnchors();
-  std::map<uint32_t, String> names; // a show goes by the latest name it was given
-  for (auto &n : loadNames())
-    if (n.second.length()) names[rootOf(links, n.first)] = n.second;
+  for (auto &n : loadNames()) { // a show goes by the latest name it was given
+    auto it = shows.find(rootOf(links, n.first));
+    if (it != shows.end() && n.second.length()) it->second.name = n.second;
+  }
+  for (auto &n : loadInfo()) {
+    auto it = shows.find(n.first);
+    if (it != shows.end()) it->second.info = n.second;
+  }
+  for (auto &it : shows) {
+    auto an = anchors.find(it.first);
+    if (an != anchors.end()) it.second.start = localTime(an->second, 0);
+  }
+  return shows;
+}
+
+void handleSessions() {
+  auto shows = loadShows();
   auto avg = [](uint32_t s, uint32_t n) { return String(n ? (float)s / n : 0.0f, 1); };
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
   String j = "[";
-  bool first = true;
-  for (auto it = agg.rbegin(); it != agg.rend(); ++it) { // newest first
-    const Agg &g = it->second;
-    if (!first) j += ",";
-    first = false;
-    auto an = anchors.find(it->first);
-    auto nm = names.find(it->first);
-    j += "{\"boot\":" + String(it->first) + ",\"minutes\":" + String(g.minutes);
-    j += ",\"name\":\"" + (nm != names.end() ? nm->second : String("")) + "\"";
+  for (auto it = shows.rbegin(); it != shows.rend(); ++it) { // newest first
+    const Show &g = it->second;
+    if (it != shows.rbegin()) j += ",";
+    j += "{\"boot\":" + String(g.boot) + ",\"minutes\":" + String(g.minutes);
+    j += ",\"name\":\"" + g.name + "\",\"start\":\"" + g.start + "\"";
     j += ",\"avgNear\":" + avg(g.sumNear, g.minutes) + ",\"avgPhones\":" + avg(g.sumPhones, g.minutes);
     j += ",\"peakNear\":" + String(g.peakNear) + ",\"peakPhones\":" + String(g.peakPhones);
-    j += ",\"minNear\":" + String(g.minutes ? g.minNear : 0) + ",\"minPhones\":" + String(g.minutes ? g.minPhones : 0);
     j += ",\"stopsAll\":" + String(g.stopsAll) + ",\"stopsPhones\":" + String(g.stopsPhones);
     j += ",\"uniqueNear\":" + String(g.newNear) + ",\"uniquePhones\":" + String(g.newPhones);
-    if (an != anchors.end()) j += ",\"start\":\"" + localTime(an->second, 0) + "\"";
-    j += "}";
+    j += ",\"busyAll\":" + String(g.busiestHour(false)) + ",\"busyPhones\":" + String(g.busiestHour(true));
+    j += ",\"sales\":" + String(g.info.sales) + ",\"fee\":" + String(g.info.fee) + ",\"note\":\"" + g.info.note + "\"}";
+    if (j.length() > 1200) {
+      server.sendContent(j);
+      j = "";
+    }
   }
   j += "]";
-  server.send(200, "application/json", j);
+  server.sendContent(j);
+  server.sendContent("");
+}
+
+// sales, booth fee and note for one show. Empty money fields mean "not entered".
+void handleInfo() {
+  uint32_t b = server.arg("b").toInt();
+  auto cents = [](const String &v) { return v.length() ? v.toInt() : -1L; };
+  Info in;
+  in.sales = cents(server.arg("s"));
+  in.fee = cents(server.arg("f"));
+  in.note = cleanNote(server.arg("n"));
+  if (b < 1 || b > bootNo || in.sales < -1 || in.sales > 99999999 || in.fee < -1 || in.fee > 99999999) {
+    server.send(400, "text/plain", "not saved");
+    return;
+  }
+  appendLine(INFO_FILE, "", String(b) + "," + String(in.sales) + "," + String(in.fee) + "," + in.note + "\n");
+  server.send(200, "text/plain", "ok");
+}
+
+String money(long cents) {
+  char b[24];
+  snprintf(b, sizeof b, "%s%ld.%02ld", cents < 0 ? "-" : "", labs(cents) / 100, labs(cents) % 100);
+  return String(b);
+}
+
+// spreadsheet with one row per show, for the chosen count mode
+void handleShowsCsv() {
+  server.sendHeader("Content-Disposition", "attachment; filename=booth-shows.csv");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/csv", "");
+  server.sendContent("show,start,counting,hours,devices,stops,devices_per_hour,stops_per_hour,busiest_hour,"
+                     "sales,booth_fee,after_fee,sales_per_stop,note\n");
+  for (auto &it : loadShows()) {
+    const Show &g = it.second;
+    float hours = g.minutes / 60.0f;
+    int devices = phonesMode ? g.newPhones : g.newNear;
+    uint32_t stops = phonesMode ? g.stopsPhones : g.stopsAll;
+    int busy = g.busiestHour(phonesMode);
+    String l = g.name + "," + g.start + "," + (phonesMode ? "phones & watches" : "all devices") + "," + String(hours, 2);
+    l += "," + (devices < 0 ? String("") : String(devices)) + "," + String(stops);
+    l += "," + (devices < 0 ? String("") : String(devices / hours, 1)) + "," + String(stops / hours, 1);
+    l += "," + (busy < 0 ? String("") : String(busy) + ":00");
+    l += "," + (g.info.sales < 0 ? String("") : money(g.info.sales)) + "," + (g.info.fee < 0 ? String("") : money(g.info.fee));
+    l += "," + (g.info.sales < 0 ? String("") : money(g.info.sales - max(g.info.fee, 0L)));
+    l += "," + (g.info.sales < 0 || !stops ? String("") : money(g.info.sales / (long)stops));
+    l += ",\"" + g.info.note + "\"\n"; // cleanNote() leaves no quotes in it
+    server.sendContent(l);
+  }
+  server.sendContent("");
 }
 
 // any unknown address (including phones' "is there internet?" checks) goes to
@@ -981,12 +1121,13 @@ void handleSerial() {
           if (t.stationary) stationary++;
         }
       Serial.printf("boot %lu \"%s\", minutes %lu, this minute %d devices, last min all %u near %u phones %u, "
-                    "stops %lu (phones %lu), unique %lu (phones %lu), tracked %d (stationary %d), thr %d dBm, stop %d s, mode %s, time %s, fs %u/%u, overflow %lu\n",
+                    "stops %lu (phones %lu), unique %lu (phones %lu), tracked %d (stationary %d), thr %d dBm, stop %d s, mode %s, time %s, fs %u/%u, overflow %lu, free memory %lu\n",
                     (unsigned long)bootNo, showName.c_str(), (unsigned long)sessMinutes, seenCount, last.all, last.near,
                     last.phones, (unsigned long)sessStopsAll, (unsigned long)sessStopsPhones,
                     (unsigned long)sessNewNear, (unsigned long)sessNewPhones, tracked, stationary,
                     nearRssi, stopSec, phonesMode ? "phones" : "all", timeKnown ? "set" : "unknown",
-                    (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes(), (unsigned long)overflowCount);
+                    (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes(), (unsigned long)overflowCount,
+                    (unsigned long)ESP.getFreeHeap());
     } else if (c == 'd') {
       printFile(LOG_FILE);
     } else if (c == 'a') {
@@ -1053,6 +1194,8 @@ void setup() {
   server.on("/api/stop", handleStop);
   server.on("/api/mode", handleMode);
   server.on("/api/sessions", handleSessions);
+  server.on("/shows.csv", handleShowsCsv);
+  server.on("/api/info", HTTP_POST, handleInfo);
   server.on("/log.csv", handleCsv);
   server.on("/api/clear", HTTP_POST, [] { eraseAll(); server.send(200, "text/plain", "ok"); });
   server.on("/api/password", HTTP_POST, handlePassword);

@@ -72,9 +72,22 @@ The page shows:
 - how many were nearby in the last minute, devices heard, stationary devices ignored
 - people who **stopped at the booth**, average and peak nearby
 - a bar chart of the last 60 minutes
-- a table of every show on file (name, start, hours, unique, stops, avg / peak nearby)
+- **your shows, ranked** (see below)
 - settings: phones & watches only vs all devices, and the "near" threshold — about `-60` dBm = at your table, `-70` = booth plus aisle, `-80` = much of the room; and how many seconds of staying nearby count as a stop
 - **Download CSV** and **Erase all data**
+
+### Comparing shows
+
+Under **Compare your shows**, every show on the counter is listed best first. Choose what to rank by:
+
+- **Stops per hour** and **devices per hour**: fair between short and long shows. Each show also lists its busiest hour (the clock hour with the most stops).
+- **Left after booth fee** and **sales per stop**: open **Sales, fee and note** under a show and type in your total sales and the booth fee. "Left after fee" is sales minus the fee only; it doesn't include what your goods cost.
+
+The note is for anything that explains an odd day, such as weather, your booth spot or a nearby event.
+
+Shows under 30 minutes are listed but not ranked. For a fair comparison, use the same settings and put the counter in a similar spot each time. Shows logged by older firmware counted a stop after 2 minutes instead of 30 seconds, so their stops read lower.
+
+Sales, fees and notes stay on the counter. **Download show table** saves one row per show for a spreadsheet, using the "Count" setting chosen on the page. **Erase all data** removes them too.
 
 ### If the power is cut
 

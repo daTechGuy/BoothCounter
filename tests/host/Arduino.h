@@ -76,3 +76,6 @@ struct FakeSerial {
   void printf(const char *, ...) {}
 };
 extern FakeSerial Serial;
+
+struct FakeEsp { uint32_t getFreeHeap() { return 100000; } };
+extern FakeEsp ESP;
