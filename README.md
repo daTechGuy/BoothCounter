@@ -23,7 +23,7 @@ Every minute, for each device heard:
 |---|---|
 | **near** | signal stronger than the threshold (default -70 dBm ≈ your booth + the aisle in front) |
 | **phones & watches** | the device identifies itself as one: iPhone / Apple Watch / iPad, Samsung Galaxy, Garmin, Google Nearby, or a phone/watch "appearance" tag. AirPods, AirTags, beacons, TVs, laptops and speakers are left out. Many Android phones don't identify themselves, so this mode undercounts Android users — switch to "All Bluetooth devices" if your crowd is mostly Android. |
-| **stop** | near for 2+ minutes in a row (one missed minute allowed). Counted once per visit; a device gone 3+ minutes and back is a new visit. Someone walking past is near for about one minute. |
+| **stop** | near for 30+ seconds (change it on the page). Timed in 5-second steps, and going unheard for up to 20 seconds doesn't break a stay. Counted once per visit; a device gone for more than 3 minutes and back is a new visit. Shorter settings start to count slow walkers. |
 | **unique** | different devices that came near during the whole show. Each counts once, even if it leaves and comes back, until its Bluetooth address changes. |
 | **stationary** | heard for 20+ minutes in a row — your card reader, your own phone, a neighbour's speaker. Ignored in every count from then on. (Their first 19 minutes are counted, and your own phone usually adds one "stop" per power-up.) |
 
@@ -73,7 +73,7 @@ The page shows:
 - people who **stopped at the booth**, average and peak nearby
 - a bar chart of the last 60 minutes
 - a table of every show on file (name, start, hours, unique, stops, avg / peak nearby)
-- settings: phones & watches only vs all devices, and the "near" threshold — about `-60` dBm = at your table, `-70` = booth plus aisle, `-80` = much of the room
+- settings: phones & watches only vs all devices, and the "near" threshold — about `-60` dBm = at your table, `-70` = booth plus aisle, `-80` = much of the room; and how many seconds of staying nearby count as a stop
 - **Download CSV** and **Erase all data**
 
 ### If the power is cut
@@ -141,14 +141,15 @@ At the top of `src/main.cpp`:
 | `AP_SSID` | `BoothCounter` | Wi-Fi network name |
 | `AP_PASS` | `craftshow` | Wi-Fi password (8+ chars) |
 | `DEFAULT_NEAR_RSSI` | `-70` | "near" threshold in dBm (also settable from the page) |
-| `STOP_MIN` | `2` | minutes near in a row that count as a stop |
+| `DEFAULT_STOP_SEC` | `30` | seconds near that count as a stop (also settable from the page) |
+| `STOP_GAP_SEC` | `20` | a stay carries on if the device goes unheard for up to this long |
 | `STATIONARY_MIN` | `20` | minutes in a row after which a device is ignored |
 | `VISIT_GAP_MIN` | `3` | minutes away after which a device's return is a new visit |
 | `FORGET_MIN` | `30` | minutes unheard before a device is forgotten |
 | `RESUME_MAX_SEC` | 4 hours | off for less than this = the same show carries on |
 | `UNIQUE_MAX` | `7000` | most unique devices counted per show (the page then shows `7000+`) |
 | `LED_PIN` / `LED_ACTIVE_LOW` / `LED_IS_RGB` | `8` / `true` / `false` | status LED |
-| `SCAN_SECONDS` | `10` | length of each BLE scan |
+| `SCAN_SECONDS` | `5` | length of each BLE scan |
 | `MAX_PER_MIN` / `MAX_TRACKED` | `400` / `512` | device limits per minute / across minutes |
 
 ## Tests

@@ -26,7 +26,16 @@ void hear(uint64_t addr, bool phone = false, int rssi = -50) {
   if (phone) d.mfr = std::string("\x4C\x00\x10\x01\x00", 5);
   scan->cb->onResult(d);
 }
-void minute() { closeMinute(); fakeMillis += 60000; }
+void minute() { fakeMillis = minuteStartMs + 60000; closeMinute(); }
+
+// device 1 is near every 5 seconds from second `from` to second `to` (the minute closes as time passes)
+void stay(int from, int to, int step = 5) {
+  for (int t = from; t <= to; t += step) {
+    while (t * 1000 >= (int)(minuteIdx + 1) * 60000) minute();
+    fakeMillis = minuteStartMs + (t % 60) * 1000;
+    hear(1, true);
+  }
+}
 void phoneOpensPage(long long now) { server.request("/api/time", {{"e", std::to_string(now)}, {"tz", "0"}}); }
 bool has(const std::string &s, const char *part) { return s.find(part) != std::string::npos; }
 
@@ -83,6 +92,25 @@ int main() {
       CHECK_EQ(sessNewNear, 12);
       CHECK_EQ(sessNewPhones, 6);
     });
+  });
+
+  test("a stop is 30 seconds near, also across two minutes", [] {
+    powerUp([] { stay(0, 25); minute(); CHECK_EQ(sessStopsAll, 0); });          // walked past
+    powerUp([] { stay(10, 40); minute(); CHECK_EQ(sessStopsAll, 1); });
+    powerUp([] { stay(45, 75); minute(); CHECK_EQ(sessStopsAll, 1); CHECK_EQ(sessStopsPhones, 1); });
+    powerUp([] { stay(0, 170); minute(); CHECK_EQ(sessStopsAll, 1); });         // once per visit
+    powerUp([] { stay(0, 40, 20); minute(); CHECK_EQ(sessStopsAll, 1); });      // short silences are fine
+    powerUp([] { stay(0, 50, 25); minute(); CHECK_EQ(sessStopsAll, 0); });      // long ones are not
+    powerUp([] { stay(0, 30); stay(300, 330); minute(); CHECK_EQ(sessStopsAll, 2); }); // came back
+  });
+
+  test("the stop time can be changed and is remembered", [] {
+    powerUp([] {
+      server.request("/api/stop", {{"v", "15"}});
+      server.request("/api/stop", {{"v", "3"}}); // out of range: ignored
+      CHECK_EQ(stopSec, 15);
+    });
+    powerUp([] { stay(0, 15); minute(); CHECK_EQ(sessStopsAll, 1); });
   });
 
   test("a power cut keeps the total and doesn't recount devices", [] {
