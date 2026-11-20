@@ -1,19 +1,24 @@
-// Booth traffic counter for ESP32-C3
+// BoothCounter - booth traffic estimator for ESP32-C3
 //
 // Starts on power-up. Every minute it records how many unique Bluetooth (BLE)
-// devices it heard: all of them, and "near" ones (signal stronger than a
-// threshold). Each minute is appended to flash (LittleFS), so a power cut
+// devices it heard, and appends one line to flash (LittleFS), so a power cut
 // loses at most the minute in progress.
 //
-// View it on a phone: join Wi-Fi "BoothCounter", open http://192.168.4.1
-// Opening the page also gives the counter the real time (it has no clock).
+//  - "near"      signal stronger than a threshold (booth + aisle in front)
+//  - "phones"    only devices that identify as phones / watches
+//  - "stops"     near for 2+ minutes in a row: someone who stopped at the booth
+//  - stationary  devices nearby for 20+ minutes (your card reader, a
+//                neighbour's speaker) are excluded from every count
+//
+// View it on a phone: join Wi-Fi "BoothCounter"; the page should open by
+// itself (otherwise go to http://192.168.4.1). Opening the page also gives the
+// counter the real time (it has no clock), and lets you name the show.
 //
 // USB serial commands (115200): s=status  d=dump log  a=time anchors
 //                               n=devices this minute  X=erase all data
 //
-// NOTE: this counts devices, not people. Phones change their Bluetooth ID,
-// some are silent, some people carry 3 devices. Treat the numbers as a
-// traffic index and calibrate it against a few hand counts.
+// NOTE: this counts devices, not people. Treat the numbers as a traffic index
+// and calibrate them against a few hand counts.
 
 #include <Arduino.h>
 #include <BLEDevice.h>
@@ -21,48 +26,155 @@
 #include <BLEAdvertisedDevice.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <map>
-#include <vector>
 
 // ---------------- settings ----------------
 static const char *AP_SSID = "BoothCounter";
 static const char *AP_PASS = "craftshow"; // 8+ characters. Change before a show.
 static const int DEFAULT_NEAR_RSSI = -70; // dBm. Higher (e.g. -60) = closer only.
 static const uint32_t SCAN_SECONDS = 10;
-static const int MAX_PER_MIN = 400;
+static const int MAX_PER_MIN = 400;       // unique devices tracked per minute
+static const int MAX_TRACKED = 512;       // devices remembered across minutes
+static const uint32_t STATIONARY_MIN = 20;  // nearby this long = part of the furniture
+static const uint32_t STOP_MIN = 2;         // near this many minutes in a row = a stop
+static const uint32_t VISIT_GAP_MIN = 3;    // gone longer than this = a new visit
+static const uint32_t FORGET_MIN = 30;      // not heard this long = forget it
+
+// Status LED. ESP32-C3 SuperMini: blue LED on GPIO 8, lit when LOW.
+// ESP32-C3-DevKitM-1: RGB LED on GPIO 8 -> set LED_IS_RGB to true.
+// No LED / don't want it: set LED_PIN to -1.
+static const int LED_PIN = 8;
+static const bool LED_ACTIVE_LOW = true;
+static const bool LED_IS_RGB = false;
+static const uint32_t HEARTBEAT_MS = 5000;
 
 static const char *LOG_FILE = "/log.csv";
 static const char *ANCHOR_FILE = "/anchors.csv";
+static const char *NAMES_FILE = "/names.csv";
 
 // ---------------- state ----------------
 Preferences prefs;
 WebServer server(80);
+DNSServer dns;
 BLEScan *scan = nullptr;
 
 uint32_t bootNo = 0;
 volatile int nearRssi = DEFAULT_NEAR_RSSI;
+bool phonesMode = true; // headline numbers count phones/watches only
+bool fsOk = false;
+String showName;
 
+// devices heard in the current minute (filled from the BLE task)
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 uint64_t seenAddr[MAX_PER_MIN];
 int8_t seenRssi[MAX_PER_MIN];
+bool seenPhone[MAX_PER_MIN];
 volatile int seenCount = 0;
 volatile uint32_t overflowCount = 0;
 volatile bool scanning = false;
 uint32_t scanRetryAt = 0;
 
-uint32_t minuteIdx = 0;          // completed minutes since boot
+// devices remembered across minutes
+struct Track {
+  uint64_t key;
+  uint32_t visitStart;  // first minute of the current visit
+  uint32_t lastSeen;    // last minute heard (0 = empty slot)
+  uint32_t lastNear;    // last minute heard as "near"
+  uint8_t nearStreak;   // consecutive near minutes (1 missed minute allowed)
+  bool stopCounted;
+  bool stationary;
+  bool phone;
+};
+Track tracks[MAX_TRACKED];
+
+uint32_t minuteIdx = 0; // completed minutes since boot
 uint32_t nextMinuteMs = 60000;
 bool timeKnown = false;
 
-uint16_t ringNear[60] = {0}, ringAll[60] = {0};
-uint32_t sessMinutes = 0, sessSumNear = 0, sessSumAll = 0;
-uint16_t sessPeakNear = 0;
-uint16_t lastAll = 0, lastNear = 0;
+struct Minute {
+  uint16_t all = 0, near = 0, phones = 0, stopsAll = 0, stopsPhones = 0, stationary = 0;
+};
+Minute ring[60];
+Minute last;
+uint32_t sessMinutes = 0;
+uint32_t sessSumNear = 0, sessSumPhones = 0, sessStopsAll = 0, sessStopsPhones = 0;
+uint16_t sessPeakNear = 0, sessPeakPhones = 0;
+
+// ---------------- LED ----------------
+int ledBlinksLeft = 0;
+bool ledLit = false;
+uint32_t ledToggleAt = 0, ledNextBeat = 0;
+
+void ledSet(bool on) {
+  if (LED_PIN < 0) return;
+  if (LED_IS_RGB) neopixelWrite(LED_PIN, 0, on ? 24 : 0, on ? 8 : 0);
+  else digitalWrite(LED_PIN, (on != LED_ACTIVE_LOW) ? HIGH : LOW);
+}
+
+void ledBlink(int n) {
+  if (ledBlinksLeft < n) ledBlinksLeft = n;
+}
+
+// 1 short blip every 5 s = running. 2 blips = a minute was saved.
+// Fast blipping = storage problem.
+void ledTick() {
+  uint32_t now = millis();
+  if ((int32_t)(now - ledNextBeat) >= 0) {
+    ledNextBeat = now + (fsOk ? HEARTBEAT_MS : 500);
+    ledBlink(1);
+  }
+  if (ledBlinksLeft > 0 && (int32_t)(now - ledToggleAt) >= 0) {
+    if (!ledLit) {
+      ledSet(true);
+      ledLit = true;
+      ledToggleAt = now + 40;
+    } else {
+      ledSet(false);
+      ledLit = false;
+      ledBlinksLeft--;
+      ledToggleAt = now + 200;
+    }
+  }
+}
 
 // ---------------- BLE ----------------
+// Does this advertisement look like a phone or watch someone is carrying?
+bool looksPersonal(BLEAdvertisedDevice &d) {
+  if (d.haveAppearance()) {
+    uint16_t cat = d.getAppearance() >> 6; // 1 = phone, 3 = watch
+    if (cat == 1 || cat == 3) return true;
+  }
+  if (d.haveManufacturerData()) {
+    std::string m = d.getManufacturerData();
+    if (m.size() >= 2) {
+      uint16_t company = (uint8_t)m[0] | ((uint8_t)m[1] << 8);
+      if (company == 0x004C) { // Apple: look through the message types
+        size_t i = 2;
+        while (i + 1 < m.size()) {
+          uint8_t type = m[i], len = m[i + 1];
+          if (type == 0x10) return true;  // "Nearby Info": iPhone, Apple Watch, iPad
+          if (type == 0x02) return false; // iBeacon
+          i += 2 + len;
+        }
+        return false; // AirPods, AirTags / Find My, Macs, Apple TV ...
+      }
+      if (company == 0x0075) return true; // Samsung Galaxy phones / watches
+      if (company == 0x0087) return true; // Garmin watches
+    }
+  }
+  if (d.haveServiceUUID()) {
+    static const BLEUUID googleNearby((uint16_t)0xFEF3);
+    for (int i = 0; i < d.getServiceUUIDCount(); i++)
+      if (d.getServiceUUID(i).equals(googleNearby)) return true;
+  }
+  return false;
+}
+
 class ScanCB : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice d) override {
     BLEAddress a = d.getAddress();
@@ -72,12 +184,14 @@ class ScanCB : public BLEAdvertisedDeviceCallbacks {
     int r = d.getRSSI();
     if (r < -127) r = -127;
     if (r > 0) r = 0;
+    bool phone = looksPersonal(d);
     portENTER_CRITICAL(&mux);
     int n = seenCount;
     bool found = false;
     for (int i = 0; i < n; i++) {
       if (seenAddr[i] == k) {
         if (r > seenRssi[i]) seenRssi[i] = r;
+        seenPhone[i] = seenPhone[i] || phone;
         found = true;
         break;
       }
@@ -86,6 +200,7 @@ class ScanCB : public BLEAdvertisedDeviceCallbacks {
       if (n < MAX_PER_MIN) {
         seenAddr[n] = k;
         seenRssi[n] = r;
+        seenPhone[n] = phone;
         seenCount = n + 1;
       } else {
         overflowCount++;
@@ -104,6 +219,12 @@ void startScan() {
 }
 
 // ---------------- storage ----------------
+// fileExists() logs an error for missing files; stat() is quiet
+bool fileExists(const char *path) {
+  struct stat st;
+  return stat((String("/littlefs") + path).c_str(), &st) == 0;
+}
+
 void appendLine(const char *path, const char *header, const String &line) {
   File f = LittleFS.open(path, FILE_APPEND, true);
   if (!f) {
@@ -123,17 +244,41 @@ struct Anchor {
 
 std::map<uint32_t, Anchor> loadAnchors() {
   std::map<uint32_t, Anchor> m;
+  if (!fileExists(ANCHOR_FILE)) return m;
   File f = LittleFS.open(ANCHOR_FILE, FILE_READ);
-  if (!f) return m;
-  while (f.available()) {
+  while (f && f.available()) {
     String l = f.readStringUntil('\n');
     unsigned long b, up;
     long long ep;
     int tz;
     if (sscanf(l.c_str(), "%lu,%lu,%lld,%d", &b, &up, &ep, &tz) == 4) m[b] = {(uint32_t)up, (int64_t)ep, tz};
   }
-  f.close();
+  if (f) f.close();
   return m;
+}
+
+std::map<uint32_t, String> loadNames() {
+  std::map<uint32_t, String> m;
+  if (!fileExists(NAMES_FILE)) return m;
+  File f = LittleFS.open(NAMES_FILE, FILE_READ);
+  while (f && f.available()) {
+    String l = f.readStringUntil('\n');
+    int c = l.indexOf(',');
+    if (c > 0) m[(uint32_t)l.substring(0, c).toInt()] = l.substring(c + 1); // last one wins
+  }
+  if (f) f.close();
+  return m;
+}
+
+// keep names safe for CSV, JSON and HTML
+String cleanName(const String &in) {
+  String out;
+  for (size_t i = 0; i < in.length() && out.length() < 40; i++) {
+    char c = in[i];
+    if (isalnum((unsigned char)c) || strchr(" -_.'&#/()!", c)) out += c;
+  }
+  out.trim();
+  return out;
 }
 
 String localTime(const Anchor &a, uint32_t minute) {
@@ -145,52 +290,128 @@ String localTime(const Anchor &a, uint32_t minute) {
   return String(buf);
 }
 
+struct Row {
+  unsigned long boot = 0, minute = 0;
+  int all = 0, near = 0, phones = 0, stopsAll = 0, stopsPhones = 0, stationary = 0;
+};
+
+// accepts the current 8-column rows and the original 4-column rows
+bool parseRow(const String &l, Row &r) {
+  int n = sscanf(l.c_str(), "%lu,%lu,%d,%d,%d,%d,%d,%d", &r.boot, &r.minute, &r.all, &r.near, &r.phones,
+                 &r.stopsAll, &r.stopsPhones, &r.stationary);
+  return n >= 4;
+}
+
+void resetSession() {
+  sessMinutes = sessSumNear = sessSumPhones = sessStopsAll = sessStopsPhones = 0;
+  sessPeakNear = sessPeakPhones = 0;
+  for (auto &m : ring) m = Minute();
+}
+
 void eraseAll() {
   LittleFS.remove(LOG_FILE);
   LittleFS.remove(ANCHOR_FILE);
-  sessMinutes = sessSumNear = sessSumAll = 0;
-  sessPeakNear = 0;
-  memset(ringNear, 0, sizeof ringNear);
-  memset(ringAll, 0, sizeof ringAll);
-  // keep this boot's time anchor so new rows still get timestamps
+  LittleFS.remove(NAMES_FILE);
+  resetSession();
+  // keep this power-up's time and name so new rows still get them
   if (timeKnown) {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
-    int tz = prefs.getInt("tz", 0);
-    appendLine(ANCHOR_FILE, "", String(bootNo) + "," + String(millis() / 1000) + "," + String((long long)tv.tv_sec) + "," + String(tz) + "\n");
+    appendLine(ANCHOR_FILE, "", String(bootNo) + "," + String(millis() / 1000) + "," +
+                                    String((long long)tv.tv_sec) + "," + String(prefs.getInt("tz", 0)) + "\n");
   }
+  if (showName.length()) appendLine(NAMES_FILE, "", String(bootNo) + "," + showName + "\n");
   Serial.println("All data erased.");
 }
 
 // ---------------- minute bookkeeping ----------------
+Track *findTrack(uint64_t key) {
+  Track *empty = nullptr, *oldest = nullptr;
+  for (int i = 0; i < MAX_TRACKED; i++) {
+    Track &t = tracks[i];
+    if (t.lastSeen && minuteIdx - t.lastSeen > FORGET_MIN) t.lastSeen = 0; // forget
+    if (t.lastSeen && t.key == key) return &t;
+    if (!t.lastSeen && !empty) empty = &t;
+    if (t.lastSeen && (!oldest || t.lastSeen < oldest->lastSeen)) oldest = &t;
+  }
+  Track *t = empty ? empty : oldest;
+  *t = Track();
+  t->key = key;
+  t->visitStart = minuteIdx;
+  return t;
+}
+
 void closeMinute() {
-  int all = 0, near = 0;
+  static uint64_t addr[MAX_PER_MIN];
+  static int8_t rssi[MAX_PER_MIN];
+  static bool phone[MAX_PER_MIN];
   int thr = nearRssi;
   portENTER_CRITICAL(&mux);
-  all = seenCount;
-  for (int i = 0; i < all; i++)
-    if (seenRssi[i] >= thr) near++;
+  int n = seenCount;
+  memcpy(addr, seenAddr, n * sizeof(uint64_t));
+  memcpy(rssi, seenRssi, n);
+  memcpy(phone, seenPhone, n * sizeof(bool));
   seenCount = 0;
   portEXIT_CRITICAL(&mux);
 
-  // restart the scan so devices still in range get counted again next minute
+  // restart the scan so devices still in range get reported again next minute
   scan->stop();
   scanning = false;
 
   minuteIdx++;
-  lastAll = all;
-  lastNear = near;
-  ringAll[minuteIdx % 60] = all;
-  ringNear[minuteIdx % 60] = near;
-  sessMinutes++;
-  sessSumAll += all;
-  sessSumNear += near;
-  if (near > sessPeakNear) sessPeakNear = near;
+  Minute m;
+  for (int i = 0; i < n; i++) {
+    Track *t = findTrack(addr[i]);
+    bool isNew = t->lastSeen == 0;
+    if (!isNew && minuteIdx - t->lastSeen > VISIT_GAP_MIN) { // came back: new visit
+      t->visitStart = minuteIdx;
+      t->nearStreak = 0;
+      t->stopCounted = false;
+    }
+    t->lastSeen = minuteIdx;
+    t->phone = t->phone || phone[i];
+    if (minuteIdx - t->visitStart + 1 >= STATIONARY_MIN) t->stationary = true;
 
-  appendLine(LOG_FILE, "boot,minute,devices_all,devices_near\n",
-             String(bootNo) + "," + String(minuteIdx) + "," + String(all) + "," + String(near) + "\n");
-  Serial.printf("boot %lu  min %lu  all %d  near %d (>= %d dBm)\n", (unsigned long)bootNo,
-                (unsigned long)minuteIdx, all, near, thr);
+    bool near = rssi[i] >= thr;
+    if (near) {
+      t->nearStreak = (t->lastNear && minuteIdx - t->lastNear <= 2) ? t->nearStreak + 1 : 1;
+      t->lastNear = minuteIdx;
+    }
+
+    if (t->stationary) {
+      m.stationary++;
+      continue;
+    }
+    m.all++;
+    if (near) {
+      m.near++;
+      if (t->phone) m.phones++;
+    }
+    if (near && t->nearStreak >= STOP_MIN && !t->stopCounted) {
+      t->stopCounted = true;
+      m.stopsAll++;
+      if (t->phone) m.stopsPhones++;
+    }
+  }
+
+  last = m;
+  ring[minuteIdx % 60] = m;
+  sessMinutes++;
+  sessSumNear += m.near;
+  sessSumPhones += m.phones;
+  sessStopsAll += m.stopsAll;
+  sessStopsPhones += m.stopsPhones;
+  if (m.near > sessPeakNear) sessPeakNear = m.near;
+  if (m.phones > sessPeakPhones) sessPeakPhones = m.phones;
+
+  appendLine(LOG_FILE, "boot,minute,devices_all,devices_near,phones_near,stops_all,stops_phones,stationary\n",
+             String(bootNo) + "," + String(minuteIdx) + "," + String(m.all) + "," + String(m.near) + "," +
+                 String(m.phones) + "," + String(m.stopsAll) + "," + String(m.stopsPhones) + "," +
+                 String(m.stationary) + "\n");
+  ledBlink(2);
+  Serial.printf("boot %lu min %lu | all %u near %u phones %u | stops %u (phones %u) | stationary %u\n",
+                (unsigned long)bootNo, (unsigned long)minuteIdx, m.all, m.near, m.phones, m.stopsAll,
+                m.stopsPhones, m.stationary);
 }
 
 // ---------------- web ----------------
@@ -205,63 +426,88 @@ h1{font-size:20px;margin:4px 0 12px}.card{background:var(--card);border:1px soli
 .big{font-size:56px;font-weight:700;line-height:1}.mut{color:var(--mut);font-size:14px}
 .row{display:flex;gap:12px}.row>div{flex:1}.num{font-size:24px;font-weight:600}
 #bars{display:flex;align-items:flex-end;gap:2px;height:80px;margin-top:8px}#bars div{flex:1;background:var(--bar);border-radius:2px 2px 0 0;min-height:1px}
-button,input{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg)}
+button,input,select{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg)}
 a.btn{display:inline-block;padding:8px 12px;border-radius:8px;background:var(--bar);color:#fff;text-decoration:none}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:right;padding:4px;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left}
-.warn{color:var(--warn)}
+.warn{color:var(--warn)}.flex{display:flex;gap:8px}.flex input{flex:1;min-width:0}
 </style></head><body><main>
-<h1>Booth Counter</h1>
-<div class="card"><div class="mut">Nearby devices, last minute</div><div class="big" id="near">–</div>
-<div class="mut"><span id="all">–</span> devices heard in total · this minute so far: <span id="cur">–</span></div></div>
-<div class="card row"><div><div class="mut">Avg nearby / min</div><div class="num" id="avg">–</div></div>
-<div><div class="mut">Peak</div><div class="num" id="peak">–</div></div><div><div class="mut">Minutes logged</div><div class="num" id="mins">–</div></div></div>
-<div class="card"><div class="mut">Nearby devices, last 60 minutes</div><div id="bars"></div></div>
-<div class="card"><div class="mut">Shows / power-ups on file</div><div id="sess" class="mut">Loading…</div></div>
-<div class="card"><div class="mut" style="margin-bottom:8px">"Nearby" means signal stronger than</div>
+<h1 id="title">Booth Counter</h1>
+<div class="card"><div class="mut">Show name</div><div class="flex" style="margin-top:6px">
+<input id="name" maxlength="40" placeholder="e.g. Holiday Fair 2026"><button onclick="saveName()">Save</button></div></div>
+<div class="card"><div class="mut" id="headLbl">Nearby, last minute</div><div class="big" id="near">–</div>
+<div class="mut"><span id="all">–</span> devices heard · <span id="stat">–</span> stationary ignored · this minute so far: <span id="cur">–</span></div></div>
+<div class="card row"><div><div class="mut">Stopped at booth</div><div class="num" id="stops">–</div></div>
+<div><div class="mut">Avg nearby / min</div><div class="num" id="avg">–</div></div>
+<div><div class="mut">Peak</div><div class="num" id="peak">–</div></div></div>
+<div class="card"><div class="mut">Nearby, last 60 minutes</div><div id="bars"></div><div class="mut" id="mins" style="margin-top:4px"></div></div>
+<div class="card"><div class="mut">Shows on file</div><div id="sess" class="mut">Loading…</div></div>
+<div class="card"><div class="mut" style="margin-bottom:6px">Count</div>
+<select id="mode" onchange="saveMode()"><option value="1">Phones &amp; watches only</option><option value="0">All Bluetooth devices</option></select>
+<div class="mut" style="margin:12px 0 6px">"Nearby" means signal stronger than</div>
 <input id="thr" type="number" min="-100" max="-30" style="width:90px"> dBm <button onclick="saveThr()">Save</button>
 <div class="mut" style="margin-top:6px">-60 ≈ right at the table · -70 ≈ booth + aisle in front · -80 ≈ much of the room</div></div>
 <div class="card"><a class="btn" href="/log.csv">Download CSV</a> <button onclick="wipe()" class="warn">Erase all data</button>
 <div class="mut" id="fs" style="margin-top:8px"></div></div>
 </main><script>
-const $=id=>document.getElementById(id);
+const $=id=>document.getElementById(id);let mode=1;
 fetch('/api/time?e='+Math.floor(Date.now()/1000)+'&tz='+new Date().getTimezoneOffset());
-async function tick(){try{const s=await (await fetch('/api/status')).json();
-$('near').textContent=s.lastNear;$('all').textContent=s.lastAll;$('cur').textContent=s.cur;
-$('avg').textContent=s.avgNear;$('peak').textContent=s.peakNear;$('mins').textContent=s.minutes;
-if(document.activeElement!==$('thr'))$('thr').value=s.thr;
-const mx=Math.max(1,...s.ring);$('bars').innerHTML=s.ring.map(v=>'<div style="height:'+(v/mx*100)+'%" title="'+v+'"></div>').join('');
+async function tick(){try{const s=await (await fetch('/api/status')).json();mode=s.mode;const p=mode==1;
+$('headLbl').textContent=(p?'Phones & watches':'Devices')+' nearby, last minute';
+$('near').textContent=p?s.lastPhones:s.lastNear;$('all').textContent=s.lastAll;$('stat').textContent=s.lastStationary;$('cur').textContent=s.cur;
+$('stops').textContent=p?s.stopsPhones:s.stopsAll;$('avg').textContent=p?s.avgPhones:s.avgNear;$('peak').textContent=p?s.peakPhones:s.peakNear;
+$('mins').textContent=s.minutes+' minutes logged since power-up';
+if(document.activeElement!==$('thr'))$('thr').value=s.thr;if(document.activeElement!==$('mode'))$('mode').value=s.mode;
+if(document.activeElement!==$('name'))$('name').value=s.name;$('title').textContent=s.name||'Booth Counter';
+const r=p?s.ringPhones:s.ringNear;const mx=Math.max(1,...r);$('bars').innerHTML=r.map(v=>'<div style="height:'+(v/mx*100)+'%" title="'+v+'"></div>').join('');
 $('fs').textContent='Storage used: '+Math.round(s.fsUsed/1024)+' KB of '+Math.round(s.fsTotal/1024)+' KB'+(s.overflow?' · overflow '+s.overflow:'');}catch(e){}}
-async function sess(){try{const a=await (await fetch('/api/sessions')).json();
+async function sess(){try{const a=await (await fetch('/api/sessions')).json();const p=mode==1;
 if(!a.length){$('sess').textContent='No data yet.';return}
-$('sess').innerHTML='<table><tr><th>Started</th><th>Hours</th><th>Avg near</th><th>Peak</th><th>Min</th></tr>'+
-a.map(x=>'<tr><td>'+(x.start||('#'+x.boot+' (no time)'))+'</td><td>'+(x.minutes/60).toFixed(1)+'</td><td>'+x.avgNear+'</td><td>'+x.peakNear+'</td><td>'+x.minNear+'</td></tr>').join('')+'</table>';}catch(e){}}
+$('sess').innerHTML='<table><tr><th>Show</th><th>Hours</th><th>Stops</th><th>Avg</th><th>Peak</th><th>Min</th></tr>'+
+a.map(x=>'<tr><td>'+(x.name||'#'+x.boot)+'<br><span class="mut">'+(x.start||'time not set')+'</span></td><td>'+(x.minutes/60).toFixed(1)+'</td><td>'+(p?x.stopsPhones:x.stopsAll)+'</td><td>'+(p?x.avgPhones:x.avgNear)+'</td><td>'+(p?x.peakPhones:x.peakNear)+'</td><td>'+(p?x.minPhones:x.minNear)+'</td></tr>').join('')+'</table>';}catch(e){}}
 async function saveThr(){await fetch('/api/threshold?v='+$('thr').value);tick()}
+async function saveMode(){await fetch('/api/mode?v='+$('mode').value);await tick();sess()}
+async function saveName(){await fetch('/api/name?n='+encodeURIComponent($('name').value));$('name').blur();await tick();sess()}
 async function wipe(){if(confirm('Erase ALL logged data? This cannot be undone.')){await fetch('/api/clear',{method:'POST'});tick();sess()}}
-tick();sess();setInterval(tick,5000);setInterval(sess,60000);
+tick().then(sess);setInterval(tick,5000);setInterval(sess,60000);
 </script></body></html>)HTML";
 
+String ringJson(bool phones) {
+  String j = "[";
+  uint32_t n = minuteIdx < 60 ? minuteIdx : 60;
+  for (uint32_t i = 0; i < n; i++) {
+    const Minute &m = ring[(minuteIdx - n + 1 + i) % 60];
+    if (i) j += ",";
+    j += String(phones ? m.phones : m.near);
+  }
+  return j + "]";
+}
+
 void handleStatus() {
+  auto avg = [](uint32_t sum) { return String(sessMinutes ? (float)sum / sessMinutes : 0.0f, 1); };
   String j = "{";
   j += "\"boot\":" + String(bootNo);
+  j += ",\"name\":\"" + showName + "\"";
+  j += ",\"mode\":" + String(phonesMode ? 1 : 0);
   j += ",\"minutes\":" + String(sessMinutes);
   j += ",\"timeKnown\":" + String(timeKnown ? "true" : "false");
   j += ",\"cur\":" + String(seenCount);
-  j += ",\"lastAll\":" + String(lastAll);
-  j += ",\"lastNear\":" + String(lastNear);
-  j += ",\"avgNear\":" + String(sessMinutes ? (float)sessSumNear / sessMinutes : 0.0f, 1);
+  j += ",\"lastAll\":" + String(last.all);
+  j += ",\"lastNear\":" + String(last.near);
+  j += ",\"lastPhones\":" + String(last.phones);
+  j += ",\"lastStationary\":" + String(last.stationary);
+  j += ",\"stopsAll\":" + String(sessStopsAll);
+  j += ",\"stopsPhones\":" + String(sessStopsPhones);
+  j += ",\"avgNear\":" + avg(sessSumNear);
+  j += ",\"avgPhones\":" + avg(sessSumPhones);
   j += ",\"peakNear\":" + String(sessPeakNear);
+  j += ",\"peakPhones\":" + String(sessPeakPhones);
   j += ",\"thr\":" + String(nearRssi);
   j += ",\"overflow\":" + String(overflowCount);
   j += ",\"fsUsed\":" + String(LittleFS.usedBytes());
   j += ",\"fsTotal\":" + String(LittleFS.totalBytes());
-  j += ",\"ring\":[";
-  uint32_t n = minuteIdx < 60 ? minuteIdx : 60;
-  for (uint32_t i = 0; i < n; i++) {
-    uint32_t m = minuteIdx - n + 1 + i;
-    if (i) j += ",";
-    j += String(ringNear[m % 60]);
-  }
-  j += "]}";
+  j += ",\"ringNear\":" + ringJson(false);
+  j += ",\"ringPhones\":" + ringJson(true);
+  j += "}";
   server.send(200, "application/json", j);
 }
 
@@ -281,6 +527,16 @@ void handleTime() {
   server.send(200, "text/plain", timeKnown ? "ok" : "no");
 }
 
+void handleName() {
+  String n = cleanName(server.arg("n"));
+  if (n != showName) {
+    showName = n;
+    appendLine(NAMES_FILE, "", String(bootNo) + "," + showName + "\n");
+    Serial.printf("Show name: %s\n", showName.c_str());
+  }
+  server.send(200, "text/plain", showName);
+}
+
 void handleThreshold() {
   if (server.hasArg("v")) {
     int v = server.arg("v").toInt();
@@ -292,23 +548,32 @@ void handleThreshold() {
   server.send(200, "text/plain", String(nearRssi));
 }
 
+void handleMode() {
+  if (server.hasArg("v")) {
+    phonesMode = server.arg("v").toInt() != 0;
+    prefs.putBool("phones", phonesMode);
+  }
+  server.send(200, "text/plain", phonesMode ? "1" : "0");
+}
+
 void handleCsv() {
   auto anchors = loadAnchors();
-  File f = LittleFS.open(LOG_FILE, FILE_READ);
+  auto names = loadNames();
   server.sendHeader("Content-Disposition", "attachment; filename=booth-counts.csv");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/csv", "");
-  server.sendContent("boot,minute,local_time,devices_all,devices_near\n");
+  server.sendContent("boot,minute,local_time,show,devices_all,devices_near,phones_near,stops_all,stops_phones,stationary\n");
+  File f = fileExists(LOG_FILE) ? LittleFS.open(LOG_FILE, FILE_READ) : File();
   if (f) {
     String buf;
     while (f.available()) {
-      String l = f.readStringUntil('\n');
-      unsigned long b, m;
-      int a, nr;
-      if (sscanf(l.c_str(), "%lu,%lu,%d,%d", &b, &m, &a, &nr) != 4) continue;
-      auto it = anchors.find(b);
-      String t = it != anchors.end() ? localTime(it->second, m) : String("");
-      buf += String(b) + "," + String(m) + "," + t + "," + String(a) + "," + String(nr) + "\n";
+      Row r;
+      if (!parseRow(f.readStringUntil('\n'), r)) continue;
+      auto an = anchors.find(r.boot);
+      auto nm = names.find(r.boot);
+      buf += String(r.boot) + "," + String(r.minute) + "," + (an != anchors.end() ? localTime(an->second, r.minute) : String("")) +
+             "," + (nm != names.end() ? nm->second : String("")) + "," + String(r.all) + "," + String(r.near) + "," +
+             String(r.phones) + "," + String(r.stopsAll) + "," + String(r.stopsPhones) + "," + String(r.stationary) + "\n";
       if (buf.length() > 1200) {
         server.sendContent(buf);
         buf = "";
@@ -321,24 +586,32 @@ void handleCsv() {
 }
 
 void handleSessions() {
-  struct Agg { uint32_t minutes = 0, sumNear = 0; uint16_t peak = 0, minN = 65535; };
+  struct Agg {
+    uint32_t minutes = 0, sumNear = 0, sumPhones = 0, stopsAll = 0, stopsPhones = 0;
+    int peakNear = 0, peakPhones = 0, minNear = 99999, minPhones = 99999;
+  };
   std::map<uint32_t, Agg> agg;
-  File f = LittleFS.open(LOG_FILE, FILE_READ);
+  File f = fileExists(LOG_FILE) ? LittleFS.open(LOG_FILE, FILE_READ) : File();
   if (f) {
     while (f.available()) {
-      String l = f.readStringUntil('\n');
-      unsigned long b, m;
-      int a, nr;
-      if (sscanf(l.c_str(), "%lu,%lu,%d,%d", &b, &m, &a, &nr) != 4) continue;
-      Agg &g = agg[b];
+      Row r;
+      if (!parseRow(f.readStringUntil('\n'), r)) continue;
+      Agg &g = agg[r.boot];
       g.minutes++;
-      g.sumNear += nr;
-      if (nr > g.peak) g.peak = nr;
-      if (nr < g.minN) g.minN = nr;
+      g.sumNear += r.near;
+      g.sumPhones += r.phones;
+      g.stopsAll += r.stopsAll;
+      g.stopsPhones += r.stopsPhones;
+      g.peakNear = max(g.peakNear, r.near);
+      g.peakPhones = max(g.peakPhones, r.phones);
+      g.minNear = min(g.minNear, r.near);
+      g.minPhones = min(g.minPhones, r.phones);
     }
     f.close();
   }
   auto anchors = loadAnchors();
+  auto names = loadNames();
+  auto avg = [](uint32_t s, uint32_t n) { return String(n ? (float)s / n : 0.0f, 1); };
   String j = "[";
   bool first = true;
   for (auto it = agg.rbegin(); it != agg.rend(); ++it) { // newest first
@@ -346,9 +619,13 @@ void handleSessions() {
     if (!first) j += ",";
     first = false;
     auto an = anchors.find(it->first);
+    auto nm = names.find(it->first);
     j += "{\"boot\":" + String(it->first) + ",\"minutes\":" + String(g.minutes);
-    j += ",\"avgNear\":" + String(g.minutes ? (float)g.sumNear / g.minutes : 0.0f, 1);
-    j += ",\"peakNear\":" + String(g.peak) + ",\"minNear\":" + String(g.minutes ? g.minN : 0);
+    j += ",\"name\":\"" + (nm != names.end() ? nm->second : String("")) + "\"";
+    j += ",\"avgNear\":" + avg(g.sumNear, g.minutes) + ",\"avgPhones\":" + avg(g.sumPhones, g.minutes);
+    j += ",\"peakNear\":" + String(g.peakNear) + ",\"peakPhones\":" + String(g.peakPhones);
+    j += ",\"minNear\":" + String(g.minutes ? g.minNear : 0) + ",\"minPhones\":" + String(g.minutes ? g.minPhones : 0);
+    j += ",\"stopsAll\":" + String(g.stopsAll) + ",\"stopsPhones\":" + String(g.stopsPhones);
     if (an != anchors.end()) j += ",\"start\":\"" + localTime(an->second, 0) + "\"";
     j += "}";
   }
@@ -356,13 +633,20 @@ void handleSessions() {
   server.send(200, "application/json", j);
 }
 
+// any unknown address (including phones' "is there internet?" checks) goes to
+// the counter page, so the page opens by itself when you join the Wi-Fi
+void handleRedirect() {
+  server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
+  server.send(302, "text/plain", "");
+}
+
 // ---------------- serial ----------------
 void printFile(const char *path) {
-  File f = LittleFS.exists(path) ? LittleFS.open(path, FILE_READ) : File();
-  if (!f) {
+  if (!fileExists(path)) {
     Serial.printf("(no %s)\n", path);
     return;
   }
+  File f = LittleFS.open(path, FILE_READ);
   while (f.available()) Serial.write(f.read());
   f.close();
   Serial.println("--- end ---");
@@ -372,24 +656,41 @@ void handleSerial() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == 's') {
-      Serial.printf("boot %lu, minutes %lu, this minute %d devices, last min all %u near %u, thr %d dBm, time %s, fs %u/%u bytes, overflow %lu\n",
-                    (unsigned long)bootNo, (unsigned long)sessMinutes, seenCount, lastAll, lastNear, nearRssi,
-                    timeKnown ? "set" : "unknown", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes(),
-                    (unsigned long)overflowCount);
+      int tracked = 0, stationary = 0;
+      for (auto &t : tracks)
+        if (t.lastSeen) {
+          tracked++;
+          if (t.stationary) stationary++;
+        }
+      Serial.printf("boot %lu \"%s\", minutes %lu, this minute %d devices, last min all %u near %u phones %u, "
+                    "stops %lu (phones %lu), tracked %d (stationary %d), thr %d dBm, mode %s, time %s, fs %u/%u, overflow %lu\n",
+                    (unsigned long)bootNo, showName.c_str(), (unsigned long)sessMinutes, seenCount, last.all, last.near,
+                    last.phones, (unsigned long)sessStopsAll, (unsigned long)sessStopsPhones, tracked, stationary,
+                    nearRssi, phonesMode ? "phones" : "all", timeKnown ? "set" : "unknown",
+                    (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes(), (unsigned long)overflowCount);
     } else if (c == 'd') {
       printFile(LOG_FILE);
     } else if (c == 'a') {
       printFile(ANCHOR_FILE);
+      printFile(NAMES_FILE);
     } else if (c == 'n') {
-      portENTER_CRITICAL(&mux);
-      int n = seenCount;
       static uint64_t a[MAX_PER_MIN];
       static int8_t r[MAX_PER_MIN];
+      static bool p[MAX_PER_MIN];
+      portENTER_CRITICAL(&mux);
+      int n = seenCount;
       memcpy(a, seenAddr, n * sizeof(uint64_t));
       memcpy(r, seenRssi, n);
+      memcpy(p, seenPhone, n * sizeof(bool));
       portEXIT_CRITICAL(&mux);
       Serial.printf("%d devices so far this minute:\n", n);
-      for (int i = 0; i < n; i++) Serial.printf("  %012llx  %d dBm%s\n", (unsigned long long)a[i], r[i], r[i] >= nearRssi ? "  near" : "");
+      for (int i = 0; i < n; i++) {
+        const char *st = "";
+        for (auto &t : tracks)
+          if (t.lastSeen && t.key == a[i] && t.stationary) st = "  stationary";
+        Serial.printf("  %012llx  %4d dBm%s%s%s\n", (unsigned long long)a[i], r[i], r[i] >= nearRssi ? "  near" : "",
+                      p[i] ? "  phone/watch" : "", st);
+      }
     } else if (c == 'X') {
       eraseAll();
     }
@@ -399,25 +700,34 @@ void handleSerial() {
 // ---------------- main ----------------
 void setup() {
   Serial.begin(115200);
+  if (LED_PIN >= 0 && !LED_IS_RGB) pinMode(LED_PIN, OUTPUT);
+  ledSet(true);
   delay(1500);
+  ledSet(false);
 
   prefs.begin("counter", false);
   bootNo = prefs.getUInt("boot", 0) + 1;
   prefs.putUInt("boot", bootNo);
   nearRssi = prefs.getInt("thr", DEFAULT_NEAR_RSSI);
+  phonesMode = prefs.getBool("phones", true);
 
-  if (!LittleFS.begin(true)) Serial.println("! LittleFS mount failed");
+  fsOk = LittleFS.begin(true);
+  if (!fsOk) Serial.println("! LittleFS mount failed");
 
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
+  dns.start(53, "*", WiFi.softAPIP());
 
   server.on("/", [] { server.send_P(200, "text/html", PAGE); });
   server.on("/api/status", handleStatus);
   server.on("/api/time", handleTime);
+  server.on("/api/name", handleName);
   server.on("/api/threshold", handleThreshold);
+  server.on("/api/mode", handleMode);
   server.on("/api/sessions", handleSessions);
   server.on("/log.csv", handleCsv);
   server.on("/api/clear", HTTP_POST, [] { eraseAll(); server.send(200, "text/plain", "ok"); });
+  server.onNotFound(handleRedirect);
   server.begin();
 
   BLEDevice::init("");
@@ -429,13 +739,16 @@ void setup() {
   startScan();
 
   nextMinuteMs = millis() + 60000;
-  Serial.printf("Booth counter started. Boot #%lu. Wi-Fi \"%s\" -> http://%s  near >= %d dBm\n",
-                (unsigned long)bootNo, AP_SSID, WiFi.softAPIP().toString().c_str(), (int)nearRssi);
+  Serial.printf("Booth counter started. Boot #%lu. Wi-Fi \"%s\" -> http://%s  near >= %d dBm, counting %s\n",
+                (unsigned long)bootNo, AP_SSID, WiFi.softAPIP().toString().c_str(), (int)nearRssi,
+                phonesMode ? "phones/watches" : "all devices");
 }
 
 void loop() {
+  dns.processNextRequest();
   server.handleClient();
   handleSerial();
+  ledTick();
   if (!scanning && (int32_t)(millis() - scanRetryAt) >= 0) startScan();
   if ((int32_t)(millis() - nextMinuteMs) >= 0) {
     nextMinuteMs += 60000;
