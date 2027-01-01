@@ -4,6 +4,8 @@ A low-cost foot-traffic estimator for craft-show and market booths, built on an 
 
 It passively listens for Bluetooth Low Energy (BLE) advertisements and logs, once a minute, how many unique devices are around your booth — and how many people **stopped** rather than walked past. Each minute is saved to flash, so unplugging it loses at most the minute in progress. You check it from your phone; no internet, app or account needed. A report script then combines the counts with your Square or PayPal sales.
 
+> **Want real headcounts?** The [Android camera app](android/README.md) in this repo counts people (phone or not) walking past and stopping at your booth, with on-phone person detection and no images saved. Its CSV works with the same report script.
+
 ## Important: it counts devices, not people
 
 Treat the output as a **traffic index**, not a headcount:

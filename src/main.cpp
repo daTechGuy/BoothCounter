@@ -45,12 +45,18 @@ static const uint32_t STOP_MIN = 2;         // near this many minutes in a row =
 static const uint32_t VISIT_GAP_MIN = 3;    // gone longer than this = a new visit
 static const uint32_t FORGET_MIN = 30;      // not heard this long = forget it
 
-// Status LED. ESP32-C3 SuperMini: blue LED on GPIO 8, lit when LOW.
-// ESP32-C3-DevKitM-1: RGB LED on GPIO 8 -> set LED_IS_RGB to true.
-// No LED / don't want it: set LED_PIN to -1.
-static const int LED_PIN = 8;
-static const bool LED_ACTIVE_LOW = true;
-static const bool LED_IS_RGB = false;
+// Status LED - set per board in platformio.ini (LED_*_CFG build flags).
+// ESP32-C3 SuperMini: blue LED on GPIO 8, lit when LOW.
+// ESP32-C3-DevKitM-1: RGB LED on GPIO 8. ESP32-S3-DevKitC-1: RGB LED on GPIO 48 or 38.
+// No LED / don't want it: LED_PIN_CFG=-1.
+#ifndef LED_PIN_CFG
+#define LED_PIN_CFG 8
+#define LED_ACTIVE_LOW_CFG true
+#define LED_IS_RGB_CFG false
+#endif
+static const int LED_PIN = LED_PIN_CFG;
+static const bool LED_ACTIVE_LOW = LED_ACTIVE_LOW_CFG;
+static const bool LED_IS_RGB = LED_IS_RGB_CFG;
 static const uint32_t HEARTBEAT_MS = 5000;
 
 static const char *LOG_FILE = "/log.csv";

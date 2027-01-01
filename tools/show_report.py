@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Show report: combine BoothCounter CSV exports with your sales export.
 
+Reads both the ESP32 Bluetooth counter CSV and the Android camera app CSV.
+
 Usage:
   python tools/show_report.py booth-counts.csv
   python tools/show_report.py booth-counts.csv --sales square-transactions.csv
@@ -33,7 +35,20 @@ def load_counter(paths, mode):
             for r in csv.DictReader(f):
                 try:
                     t = datetime.strptime(r["local_time"], "%Y-%m-%d %H:%M") if r.get("local_time") else None
+                    if "passersby" in r:  # camera app CSV: counts people directly
+                        rows.append({
+                            "src": "camera",
+                            "boot": int(r["session"]),
+                            "time": t,
+                            "show": (r.get("show") or "").strip(),
+                            "near": int(r.get("passersby") or 0),
+                            "passed": int(r.get("passersby") or 0),
+                            "stops": int(r.get("stops") or 0),
+                        })
+                        continue
                     rows.append({
+                        "src": "bluetooth",
+                        "passed": 0,
                         "boot": int(r["boot"]),
                         "time": t,
                         "show": (r.get("show") or "").strip(),
@@ -46,13 +61,15 @@ def load_counter(paths, mode):
 
 
 def group_shows(rows):
-    """One group per show name per day. Power cuts during a show (same name,
-    same day) are merged. Unnamed power-ups are reported on their own."""
+    """One group per show name per day per counter type. Power cuts during a
+    show (same name, same day) are merged. Unnamed sessions are reported on
+    their own."""
     groups = defaultdict(list)
     for r in rows:
         day = r["time"].date().isoformat() if r["time"] else "time not set"
-        label = r["show"] or f"Power-up #{r['boot']}"
-        groups[(label, day)].append(r)
+        cam = r["src"] == "camera"
+        label = r["show"] or (f"Camera session #{r['boot']}" if cam else f"Power-up #{r['boot']}")
+        groups[(label, day, r["src"])].append(r)
     return groups
 
 
@@ -137,18 +154,21 @@ def build_report(groups, sales, ratio, mode):
     out = []
     what = "phones & watches" if mode == "phones" else "all Bluetooth devices"
     out.append("# Show report\n")
-    out.append(f"Counting {what}. Visitors = stops x {ratio:g} (calibration ratio).\n")
+    out.append(f"Bluetooth counts: {what}. Visitors = stops x {ratio:g} (calibration ratio). "
+               "Camera counts are people and are not scaled.\n")
 
     summary = []
     matched = set()
-    for (label, day), rows in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+    for (label, day, src), rows in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2])):
+        cam = src == "camera"
         rows.sort(key=lambda r: (r["time"] or datetime.min, r["boot"]))
         timed = [r for r in rows if r["time"]]
         start = timed[0]["time"] if timed else None
         end = timed[-1]["time"] if timed else None
         minutes = len(rows)
         stops = sum(r["stops"] for r in rows)
-        visitors = stops * ratio
+        passed = sum(r["passed"] for r in rows)
+        visitors = stops if cam else stops * ratio
         avg_near = sum(r["near"] for r in rows) / minutes if minutes else 0
         background = min(r["near"] for r in rows) if rows else 0
 
@@ -162,19 +182,25 @@ def build_report(groups, sales, ratio, mode):
         n_sales = len(show_sales)
 
         summary.append({
-            "label": label, "day": day, "hours": minutes / 60, "visitors": visitors, "avg": avg_near,
+            "label": label + (" (camera)" if cam else ""), "day": day, "hours": minutes / 60, "visitors": visitors, "avg": avg_near,
             "sales": n_sales, "revenue": revenue,
         })
 
-        out.append(f"\n## {label} - {day}\n")
+        out.append(f"\n## {label} - {day}" + (" (camera)" if cam else " (Bluetooth)") + "\n")
         if start:
             out.append(f"{start:%H:%M}-{end:%H:%M}, {minutes / 60:.1f} hours logged\n")
         else:
             out.append(f"{minutes / 60:.1f} hours logged (no clock time: open the phone page during the show to set it)\n")
         out.append("| Metric | Value |\n|---|---|")
-        out.append(f"| Est. visitors (stopped at booth) | {visitors:.0f} |")
-        out.append(f"| Avg nearby per minute | {avg_near:.1f} |")
-        out.append(f"| Background (lowest minute) | {background} |")
+        if cam:
+            out.append(f"| People who passed | {passed} |")
+            out.append(f"| Stopped at booth | {stops} |")
+            out.append(f"| Draw rate (stopped / passed) | {stops / passed:.0%} |" if passed else "| Draw rate | - |")
+            out.append(f"| Passersby per minute | {avg_near:.1f} |")
+        else:
+            out.append(f"| Est. visitors (stopped at booth) | {visitors:.0f} |")
+            out.append(f"| Avg nearby per minute | {avg_near:.1f} |")
+            out.append(f"| Background (lowest minute) | {background} |")
         if sales:
             out.append(f"| Sales | {n_sales} |")
             out.append(f"| Revenue | {money(revenue)} |")
@@ -196,14 +222,14 @@ def build_report(groups, sales, ratio, mode):
                 h["sales"] += 1
                 h["revenue"] += s["amount"]
             busiest = max(hours, key=lambda k: hours[k]["stops"])
-            head = "| Hour | Avg nearby | Visitors |" + (" Sales | Revenue |" if sales else "")
+            head = ("| Hour | Passersby / min | Stopped |" if cam else "| Hour | Avg nearby | Visitors |") + (" Sales | Revenue |" if sales else "")
             out.append(head)
             out.append("|---|---|---|" + ("---|---|" if sales else ""))
             for hr in sorted(hours):
                 h = hours[hr]
                 avg = sum(h["near"]) / len(h["near"]) if h["near"] else 0
                 mark = " <- busiest" if hr == busiest and len(hours) > 1 else ""
-                line = f"| {hr:02d}:00{mark} | {avg:.1f} | {h['stops'] * ratio:.0f} |"
+                line = f"| {hr:02d}:00{mark} | {avg:.1f} | {h['stops'] * (1 if cam else ratio):.0f} |"
                 if sales:
                     line += f" {h['sales']} | {money(h['revenue'])} |"
                 out.append(line)
