@@ -2,13 +2,13 @@
 
 A low-cost foot-traffic estimator for craft-show and market booths, built on an **ESP32-C3**.
 
-It passively listens for Bluetooth Low Energy (BLE) advertisements and logs, once a minute, how many unique devices are around your booth — and how many people **stopped** rather than walked past. Each minute is saved to flash, so unplugging it loses at most the minute in progress. You check it from your phone; no internet, app or account needed. A report script then combines the counts with your Square or PayPal sales.
+It passively listens for Bluetooth Low Energy (BLE) advertisements and logs, once a minute, how many devices are around your booth, how many people **stopped** rather than walked past, and the **total of unique devices** for the whole show. Each minute is saved to flash, so unplugging it loses at most the minute in progress. You check it from your phone; no internet, app or account needed. A report script then combines the counts with your Square or PayPal sales.
 
 ## Important: it counts devices, not people
 
 Treat the output as a **traffic index**, not a headcount:
 
-- Phones rotate their Bluetooth address every few minutes, so one person can look like several devices over time (counting per minute limits this).
+- Phones rotate their Bluetooth address every few minutes, so one person can look like several devices over time (counting per minute limits this; the whole-show unique total is affected most, so it reads high).
 - Some phones are quiet in a pocket; kids often carry none; some people carry a phone, watch and earbuds ("phones & watches only" mode limits this).
 - Signals travel through booth walls, so neighbouring vendors and the next aisle are heard too (the "near" threshold limits this).
 - Your own phone, card reader and neighbours' gear are always there (devices nearby for 20+ minutes are ignored automatically).
@@ -23,7 +23,8 @@ Every minute, for each device heard:
 |---|---|
 | **near** | signal stronger than the threshold (default -70 dBm ≈ your booth + the aisle in front) |
 | **phones & watches** | the device identifies itself as one: iPhone / Apple Watch / iPad, Samsung Galaxy, Garmin, Google Nearby, or a phone/watch "appearance" tag. AirPods, AirTags, beacons, TVs, laptops and speakers are left out. Many Android phones don't identify themselves, so this mode undercounts Android users — switch to "All Bluetooth devices" if your crowd is mostly Android. |
-| **stop** | near for 2+ minutes in a row (one missed minute allowed). Counted once per visit; a device gone 3+ minutes and back is a new visit. Someone walking past is near for about one minute. |
+| **stop** | near for 30+ seconds (change it on the page). Timed in 5-second steps, and going unheard for up to 20 seconds doesn't break a stay. Counted once per visit; a device gone for more than 3 minutes and back is a new visit. Shorter settings start to count slow walkers. |
+| **unique** | different devices that came near during the whole show. Each counts once, even if it leaves and comes back, until its Bluetooth address changes. |
 | **stationary** | heard for 20+ minutes in a row — your card reader, your own phone, a neighbour's speaker. Ignored in every count from then on. (Their first 19 minutes are counted, and your own phone usually adds one "stop" per power-up.) |
 
 ## Hardware
@@ -67,12 +68,21 @@ pio device monitor
 
 The page shows:
 
-- phones & watches (or all devices) nearby in the last minute, devices heard, stationary devices ignored
+- **unique phones & watches (or all devices) this show**
+- how many were nearby in the last minute, devices heard, stationary devices ignored
 - people who **stopped at the booth**, average and peak nearby
 - a bar chart of the last 60 minutes
-- a table of every show on file (name, start, hours, stops, avg / peak / min nearby)
-- settings: phones & watches only vs all devices, and the "near" threshold — about `-60` dBm = at your table, `-70` = booth plus aisle, `-80` = much of the room
+- a table of every show on file (name, start, hours, unique, stops, avg / peak nearby)
+- settings: phones & watches only vs all devices, and the "near" threshold — about `-60` dBm = at your table, `-70` = booth plus aisle, `-80` = much of the room; and how many seconds of staying nearby count as a stop
 - **Download CSV** and **Erase all data**
+
+### If the power is cut
+
+Everything logged so far is kept; you lose at most the minute in progress. Open the page again after the power returns. If the counter was off for less than 4 hours, it carries on the same show: the name, totals and unique count continue, and devices already counted are not counted again. After a longer gap it starts a new show. If it carried on but you have moved to a different show, tap **This is a different show**.
+
+This needs the page to have been opened at least once before the power cut, because that is how the counter knows the time.
+
+To avoid counting a device twice, the counter stores a scrambled ID for each one, never the Bluetooth address itself.
 
 **Change the Wi-Fi password** in `src/main.cpp` (`AP_PASS`, 8+ characters) before using it at a real show — otherwise anyone nearby who reads this README could join and erase your data.
 
@@ -93,8 +103,8 @@ python tools/show_report.py booth-counts.csv --sales transactions.csv --people-p
 ## CSV format
 
 ```
-boot,minute,local_time,show,devices_all,devices_near,phones_near,stops_all,stops_phones,stationary
-3,1,2026-11-21 09:01,Holiday Fair,14,5,3,1,1,2
+boot,minute,local_time,show,devices_all,devices_near,phones_near,stops_all,stops_phones,stationary,new_near,new_phones
+3,1,2026-11-21 09:01,Holiday Fair,14,5,3,1,1,2,4,2
 ```
 
 | Column | Meaning |
@@ -108,6 +118,7 @@ boot,minute,local_time,show,devices_all,devices_near,phones_near,stops_all,stops
 | `phones_near` | of those, phones & watches |
 | `stops_all` / `stops_phones` | new stops that minute (all devices / phones & watches) |
 | `stationary` | stationary devices ignored that minute |
+| `new_near` / `new_phones` | devices / phones & watches near for the first time this show; add them up for the unique total. Blank for rows logged by older firmware |
 
 Storage: about 40 bytes per minute; the ~900 KB data area holds months of shows. Rows logged by earlier firmware versions still load (the new columns read as 0).
 
@@ -117,7 +128,7 @@ Storage: about 40 bytes per minute; the ~900 KB data area holds months of shows.
 |---|---|
 | `s` | status |
 | `d` | dump the raw log |
-| `a` | dump time anchors and show names |
+| `a` | dump time anchors, show names and which power-ups belong to the same show |
 | `n` | list devices heard so far this minute: signal, near, phone/watch, stationary |
 | `X` | erase all data |
 
@@ -130,10 +141,21 @@ At the top of `src/main.cpp`:
 | `AP_SSID` | `BoothCounter` | Wi-Fi network name |
 | `AP_PASS` | `craftshow` | Wi-Fi password (8+ chars) |
 | `DEFAULT_NEAR_RSSI` | `-70` | "near" threshold in dBm (also settable from the page) |
-| `STOP_MIN` | `2` | minutes near in a row that count as a stop |
+| `DEFAULT_STOP_SEC` | `30` | seconds near that count as a stop (also settable from the page) |
+| `STOP_GAP_SEC` | `20` | a stay carries on if the device goes unheard for up to this long |
 | `STATIONARY_MIN` | `20` | minutes in a row after which a device is ignored |
 | `VISIT_GAP_MIN` | `3` | minutes away after which a device's return is a new visit |
 | `FORGET_MIN` | `30` | minutes unheard before a device is forgotten |
+| `RESUME_MAX_SEC` | 4 hours | off for less than this = the same show carries on |
+| `UNIQUE_MAX` | `7000` | most unique devices counted per show (the page then shows `7000+`) |
 | `LED_PIN` / `LED_ACTIVE_LOW` / `LED_IS_RGB` | `8` / `true` / `false` | status LED |
-| `SCAN_SECONDS` | `10` | length of each BLE scan |
+| `SCAN_SECONDS` | `5` | length of each BLE scan |
 | `MAX_PER_MIN` / `MAX_TRACKED` | `400` / `512` | device limits per minute / across minutes |
+
+## Tests
+
+Runs the firmware source on a PC with simulated devices and power cuts (needs `g++` on Linux, macOS or WSL):
+
+```bash
+g++ -std=c++17 -Itests/host tests/host/test_counter.cpp -o /tmp/test_counter && /tmp/test_counter
+```
