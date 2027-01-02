@@ -8,6 +8,7 @@ std::string flashDir;
 FakeSerial Serial;
 FakeFS LittleFS;
 FakeWiFi WiFi;
+FakeEsp ESP;
 
 static const long long T0 = 1800000000; // show start, seconds
 static int failures = 0;
@@ -111,6 +112,68 @@ int main() {
       CHECK_EQ(stopSec, 15);
     });
     powerUp([] { stay(0, 15); minute(); CHECK_EQ(sessStopsAll, 1); });
+  });
+
+  test("the Wi-Fi password can be changed, is kept, and can be reset over USB", [] {
+    powerUp([] {
+      CHECK_EQ(WiFi.pass == "craftshow", true);
+      firstHalf();
+      for (const char *bad : {"short", " startspace", "endspace ", "caf\xC3\xA9 latte", ""}) {
+        server.request("/api/password", {{"p", bad}});
+        CHECK_EQ(apPass == "craftshow", true);
+      }
+      CHECK_EQ(has(server.request("/api/password", {{"p", "my new & pass"}}), "ok"), true);
+      loop();
+      CHECK_EQ(WiFi.pass == "craftshow", true); // the page gets its answer first
+      fakeMillis += 2000;
+      loop();
+      CHECK_EQ(WiFi.pass == "my new & pass", true);
+    });
+    powerUp([] {
+      CHECK_EQ(WiFi.pass == "my new & pass", true);
+      server.request("/api/clear");
+      CHECK_EQ(apPass == "my new & pass", true);
+      hear(1);
+      minute();
+      Serial.input = "P";
+      loop();
+      fakeMillis += 2000;
+      loop();
+      CHECK_EQ(WiFi.pass == "craftshow", true);
+      CHECK_EQ(sessNewNear, 1);
+    });
+    powerUp([] { CHECK_EQ(WiFi.pass == "craftshow", true); });
+  });
+
+  test("shows can be compared, with sales, fee, note and busiest hour", [] {
+    const long long nine = 1800003600; // 09:00 UTC
+    powerUp([nine] {
+      phoneOpensPage(nine);
+      server.request("/api/name", {{"n", "Fair"}});
+      stay(0, 40);          // one stop at 9
+      for (int m = 0; m < 60; m++) minute();
+      stay(61 * 60, 61 * 60 + 40);
+      for (int i = 0; i <= 8; i++) { fakeMillis = minuteStartMs + i * 5000; hear(77); } // two at 10
+      minute();
+      server.request("/api/info", {{"b", "1"}, {"s", "42550"}, {"f", "6000"}, {"n", "Rainy, \"slow\" <b>50%</b>"}});
+      std::string j = server.request("/api/sessions");
+      CHECK_EQ(has(j, "\"busyAll\":10,"), true);
+      CHECK_EQ(has(j, "\"sales\":42550,\"fee\":6000,\"note\":\"Rainy, slow b50%/b\"}"), true);
+      CHECK_EQ(has(server.request("/api/info", {{"b", "9"}, {"s", "1"}}), "not saved"), true);
+      CHECK_EQ(has(server.request("/api/info", {{"b", "1"}, {"s", "-500"}}), "not saved"), true);
+    });
+    powerUp([nine] { // power cut: still the same show, details kept
+      phoneOpensPage(nine + 4200);
+      minute();
+      server.request("/api/mode", {{"v", "0"}});
+      std::string csv = server.request("/shows.csv");
+      CHECK_EQ(has(csv, ",all devices,"), true);
+      CHECK_EQ(has(csv, ",10:00,425.50,60.00,365.50,141.83,\"Rainy, slow b50%/b\"\n"), true);
+      server.request("/api/info", {{"b", "1"}, {"s", ""}, {"f", ""}, {"n", ""}}); // cleared again
+      CHECK_EQ(has(server.request("/api/sessions"), "\"sales\":-1,\"fee\":-1,\"note\":\"\""), true);
+      server.request("/api/clear");
+      CHECK_EQ(fileExists(INFO_FILE), false);
+    });
   });
 
   test("a power cut keeps the total and doesn't recount devices", [] {
